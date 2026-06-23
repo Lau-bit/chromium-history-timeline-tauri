@@ -1,0 +1,27 @@
+node_modules/
+dist/
+src-tauri/target/
+
+# Local runtime data and browser profile databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+History
+Favicons
+
+# Secrets and local environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs, OS, and editor noise
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,1484 @@
+use chrono::{DateTime, Local, TimeZone, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
+use url::Url;
+
+const CHROME_EPOCH_TO_UNIX_MS: i64 = 11_644_473_600_000;
+const SESSION_GAP_MS: i64 = 30 * 60 * 1000;
+
+struct AppState {
+    db: Mutex<Connection>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileCandidate {
+    browser: String,
+    profile_name: String,
+    path: String,
+    history_path: String,
+    excluded: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceInfo {
+    id: i64,
+    browser: String,
+    profile_name: String,
+    profile_path: String,
+    last_import_at: Option<String>,
+    visit_count: i64,
+    excluded: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportReport {
+    source: SourceInfo,
+    copied_from: String,
+    total_seen: usize,
+    inserted_visits: usize,
+    skipped_duplicates: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VisitItem {
+    visit_id: i64,
+    page_id: i64,
+    source_id: i64,
+    browser: String,
+    profile_name: String,
+    title: String,
+    url: String,
+    domain: String,
+    visit_time_ms: i64,
+    visit_time: String,
+    day: String,
+    session_key: String,
+    pinned: bool,
+    tags: Vec<String>,
+    note: String,
+    favicon: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineResponse {
+    visits: Vec<VisitItem>,
+    total: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageDetail {
+    page_id: i64,
+    title: String,
+    url: String,
+    domain: String,
+    visit_count: i64,
+    first_visit_ms: Option<i64>,
+    first_visit: Option<String>,
+    last_visit_ms: Option<i64>,
+    last_visit: Option<String>,
+    source_count: i64,
+    pinned: bool,
+    tags: Vec<String>,
+    note: String,
+    nearby: Vec<VisitItem>,
+    related: Vec<VisitItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedItem {
+    page_id: i64,
+    title: String,
+    url: String,
+    domain: String,
+    pinned: bool,
+    tags: Vec<String>,
+    note: String,
+    first_visit: Option<String>,
+    last_visit: Option<String>,
+    visit_count: i64,
+    favicon: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SiteItem {
+    domain: String,
+    parent_domain: String,
+    page_count: i64,
+    visit_count: i64,
+    first_visit_ms: Option<i64>,
+    first_visit: Option<String>,
+    last_visit_ms: Option<i64>,
+    last_visit: Option<String>,
+    saved_count: i64,
+    source_count: i64,
+    favicon: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchInput {
+    query: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    saved_only: Option<bool>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageMetaInput {
+    page_id: i64,
+    pinned: bool,
+    tags: Vec<String>,
+    note: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSummary {
+    db_path: String,
+    sources: Vec<SourceInfo>,
+    total_visits: i64,
+    total_pages: i64,
+    saved_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentRequestInput {
+    title: String,
+    mode: String,
+    purpose: String,
+    suggested_paths: Vec<String>,
+    access: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentRequest {
+    id: i64,
+    title: String,
+    mode: String,
+    purpose: String,
+    suggested_paths: Vec<String>,
+    access: String,
+    status: String,
+    selected_paths: Vec<String>,
+    created_at: String,
+    resolved_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalInterfaceInfo {
+    db_path: String,
+    export_dir: String,
+    read_only_queries: Vec<String>,
+    note: String,
+}
+
+fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Failed to resolve app data directory: {error}"))?
+        .join("history_timeline.sqlite3"))
+}
+
+fn export_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Failed to resolve app data directory: {error}"))?
+        .join("exports"))
+}
+
+fn open_app_db(app: &AppHandle) -> Result<Connection, String> {
+    let path = db_path(app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to create app data directory: {error}"))?;
+    }
+    let conn = Connection::open(path).map_err(|error| format!("Failed to open database: {error}"))?;
+    init_db(&conn)?;
+    Ok(conn)
+}
+
+fn init_db(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS sources (
+            id INTEGER PRIMARY KEY,
+            browser TEXT NOT NULL,
+            profile_name TEXT NOT NULL,
+            profile_path TEXT NOT NULL UNIQUE,
+            history_path TEXT NOT NULL,
+            last_import_at TEXT,
+            excluded INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS pages (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL UNIQUE,
+            normalized_url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            domain TEXT NOT NULL DEFAULT '',
+            first_visit_ms INTEGER,
+            last_visit_ms INTEGER,
+            visit_count INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            note TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS visits (
+            id INTEGER PRIMARY KEY,
+            source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+            browser_visit_id INTEGER NOT NULL,
+            visit_time_ms INTEGER NOT NULL,
+            transition_code INTEGER,
+            imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(source_id, browser_visit_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS excluded_profiles (
+            profile_path TEXT PRIMARY KEY,
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_requests (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            suggested_paths_json TEXT NOT NULL DEFAULT '[]',
+            access TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            selected_paths_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS favicons (
+            domain TEXT PRIMARY KEY,
+            page_url TEXT NOT NULL DEFAULT '',
+            icon_url TEXT NOT NULL DEFAULT '',
+            data_url TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pages_search ON pages(title, url, domain);
+        CREATE INDEX IF NOT EXISTS idx_pages_domain ON pages(domain);
+        CREATE INDEX IF NOT EXISTS idx_visits_time ON visits(visit_time_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_visits_page_time ON visits(page_id, visit_time_ms DESC);
+        "#,
+    )
+    .map_err(|error| format!("Failed to initialize database: {error}"))?;
+    Ok(())
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn format_ms(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+fn day_key(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn chrome_time_to_unix_ms(chrome_us: i64) -> i64 {
+    chrome_us.div_euclid(1000) - CHROME_EPOCH_TO_UNIX_MS
+}
+
+fn normalize_url(value: &str) -> String {
+    value.trim().to_string()
+}
+
+fn domain_for(value: &str) -> String {
+    Url::parse(value)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.trim_start_matches("www.").to_string()))
+        .unwrap_or_default()
+}
+
+fn parent_domain_for(domain: &str) -> String {
+    let parts: Vec<&str> = domain.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.len() <= 2 {
+        domain.to_string()
+    } else {
+        parts[parts.len() - 2..].join(".")
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        output.push(TABLE[(b0 >> 2) as usize] as char);
+        output.push(TABLE[(((b0 & 0b0000_0011) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            output.push(TABLE[(((b1 & 0b0000_1111) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(TABLE[(b2 & 0b0011_1111) as usize] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+fn import_favicons(tx: &rusqlite::Transaction<'_>, profile: &Path, temp_dir: &Path, source_id: i64, suffix: u128) -> Result<usize, String> {
+    let favicons = profile.join("Favicons");
+    if !favicons.is_file() {
+        return Ok(0);
+    }
+
+    let copy_path = temp_dir.join(format!("favicons-import-{source_id}-{suffix}.sqlite"));
+    fs::copy(&favicons, &copy_path)
+        .map_err(|error| format!("Failed to copy browser Favicons safely: {error}"))?;
+
+    let result = (|| {
+        let browser_conn = Connection::open_with_flags(&copy_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("Failed to open copied Favicons database: {error}"))?;
+        let mut stmt = browser_conn
+            .prepare(
+                r#"
+                SELECT im.page_url, COALESCE(f.url, ''), fb.image_data
+                FROM icon_mapping im
+                JOIN favicons f ON f.id = im.icon_id
+                JOIN favicon_bitmaps fb ON fb.icon_id = im.icon_id
+                WHERE im.page_url <> '' AND length(fb.image_data) > 0
+                ORDER BY fb.width DESC, fb.height DESC
+                "#,
+            )
+            .map_err(|error| format!("Failed to read Chromium favicon schema: {error}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|error| format!("Failed to query copied Favicons: {error}"))?;
+        let mut imported = 0usize;
+        let mut seen = std::collections::HashSet::new();
+
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let page_url: String = row.get(0).map_err(|error| error.to_string())?;
+            let domain = domain_for(&page_url);
+            if domain.is_empty() || !seen.insert(domain.clone()) {
+                continue;
+            }
+            let icon_url: String = row.get(1).map_err(|error| error.to_string())?;
+            let image_data: Vec<u8> = row.get(2).map_err(|error| error.to_string())?;
+            let data_url = format!("data:image/png;base64,{}", base64_encode(&image_data));
+            tx.execute(
+                r#"
+                INSERT INTO favicons (domain, page_url, icon_url, data_url, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(domain) DO UPDATE SET
+                    page_url = excluded.page_url,
+                    icon_url = excluded.icon_url,
+                    data_url = excluded.data_url,
+                    updated_at = excluded.updated_at
+                "#,
+                params![domain, page_url, icon_url, data_url, now_rfc3339()],
+            )
+            .map_err(|error| format!("Failed to cache favicon: {error}"))?;
+            imported += 1;
+        }
+        Ok(imported)
+    })();
+
+    let _ = fs::remove_file(&copy_path);
+    result
+}
+
+fn refresh_favicons_from_sources(app: &AppHandle, conn: &mut Connection) -> Result<usize, String> {
+    let sources = {
+        let mut stmt = conn
+            .prepare("SELECT id, profile_path FROM sources WHERE excluded = 0")
+            .map_err(|error| format!("Failed to prepare favicon source query: {error}"))?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| format!("Failed to read favicon sources: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to map favicon sources: {error}"))?;
+        rows
+    };
+    if sources.is_empty() {
+        return Ok(0);
+    }
+
+    let temp_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("Failed to resolve cache directory: {error}"))?;
+    fs::create_dir_all(&temp_dir).map_err(|error| format!("Failed to create cache directory: {error}"))?;
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0);
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let mut imported = 0usize;
+    for (source_id, profile_path) in sources {
+        imported += import_favicons(&tx, Path::new(&profile_path), &temp_dir, source_id, suffix)?;
+    }
+    tx.commit().map_err(|error| format!("Failed to commit favicon refresh: {error}"))?;
+    Ok(imported)
+}
+
+fn tags_from_json(value: String) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(&value).unwrap_or_default()
+}
+
+fn json_from_tags(tags: &[String]) -> Result<String, String> {
+    let clean: Vec<String> = tags
+        .iter()
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .take(24)
+        .collect();
+    serde_json::to_string(&clean).map_err(|error| format!("Failed to serialize tags: {error}"))
+}
+
+fn profile_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("Profile")
+        .to_string()
+}
+
+fn browser_from_path(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_lowercase();
+    if lower.contains("vivaldi") {
+        "Vivaldi".into()
+    } else if lower.contains("chrome") {
+        "Chrome".into()
+    } else {
+        "Chromium".into()
+    }
+}
+
+fn source_info(conn: &Connection, source_id: i64) -> Result<SourceInfo, String> {
+    conn.query_row(
+        r#"
+        SELECT s.id, s.browser, s.profile_name, s.profile_path, s.last_import_at,
+               COUNT(v.id) AS visit_count, s.excluded
+        FROM sources s
+        LEFT JOIN visits v ON v.source_id = s.id
+        WHERE s.id = ?1
+        GROUP BY s.id
+        "#,
+        [source_id],
+        |row| {
+            Ok(SourceInfo {
+                id: row.get(0)?,
+                browser: row.get(1)?,
+                profile_name: row.get(2)?,
+                profile_path: row.get(3)?,
+                last_import_at: row.get(4)?,
+                visit_count: row.get(5)?,
+                excluded: row.get::<_, i64>(6)? != 0,
+            })
+        },
+    )
+    .map_err(|error| format!("Failed to read source: {error}"))
+}
+
+fn list_sources_inner(conn: &Connection) -> Result<Vec<SourceInfo>, String> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT s.id, s.browser, s.profile_name, s.profile_path, s.last_import_at,
+                   COUNT(v.id) AS visit_count, s.excluded
+            FROM sources s
+            LEFT JOIN visits v ON v.source_id = s.id
+            GROUP BY s.id
+            ORDER BY s.browser, s.profile_name
+            "#,
+        )
+        .map_err(|error| format!("Failed to prepare source query: {error}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SourceInfo {
+                id: row.get(0)?,
+                browser: row.get(1)?,
+                profile_name: row.get(2)?,
+                profile_path: row.get(3)?,
+                last_import_at: row.get(4)?,
+                visit_count: row.get(5)?,
+                excluded: row.get::<_, i64>(6)? != 0,
+            })
+        })
+        .map_err(|error| format!("Failed to read sources: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to map sources: {error}"))
+}
+
+fn candidate_roots() -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        roots.push(("Chrome".into(), PathBuf::from(&local).join("Google\\Chrome\\User Data")));
+        roots.push(("Vivaldi".into(), PathBuf::from(local).join("Vivaldi\\User Data")));
+    }
+    roots
+}
+
+fn detect_profiles_inner(conn: &Connection) -> Vec<ProfileCandidate> {
+    let excluded: HashMap<String, bool> = conn
+        .prepare("SELECT profile_path FROM excluded_profiles")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .ok()
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .map(|path| (path, true))
+                        .collect::<HashMap<_, _>>()
+                })
+        })
+        .unwrap_or_default();
+
+    let mut candidates = Vec::new();
+    for (browser, root) in candidate_roots() {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let history = path.join("History");
+            if history.is_file() {
+                let path_string = path.to_string_lossy().to_string();
+                candidates.push(ProfileCandidate {
+                    browser: browser.clone(),
+                    profile_name: profile_name(&path),
+                    path: path_string.clone(),
+                    history_path: history.to_string_lossy().to_string(),
+                    excluded: excluded.contains_key(&path_string),
+                });
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.browser.cmp(&b.browser).then(a.profile_name.cmp(&b.profile_name)));
+    candidates
+}
+
+fn session_keys(visits: &mut [VisitItem]) {
+    let mut last_by_day: BTreeMap<String, (i64, usize)> = BTreeMap::new();
+    let mut counters: BTreeMap<String, usize> = BTreeMap::new();
+
+    for visit in visits.iter_mut().rev() {
+        let day = day_key(visit.visit_time_ms);
+        let session_index = match last_by_day.get(&day) {
+            Some((last_ms, index)) if visit.visit_time_ms - last_ms <= SESSION_GAP_MS => *index,
+            _ => {
+                let next = counters.entry(day.clone()).or_insert(0);
+                *next += 1;
+                *next
+            }
+        };
+        last_by_day.insert(day.clone(), (visit.visit_time_ms, session_index));
+        visit.session_key = format!("{day}-s{session_index}");
+    }
+}
+
+fn visit_query(conn: &Connection, input: SearchInput) -> Result<TimelineResponse, String> {
+    let query = input.query.unwrap_or_default().trim().to_string();
+    let like = format!("%{}%", query.to_lowercase());
+    let limit = input.limit.unwrap_or(500).clamp(25, 5000);
+    let saved_only = input.saved_only.unwrap_or(false);
+    let date_from = input
+        .date_from
+        .as_deref()
+        .and_then(|date| DateTime::parse_from_rfc3339(&format!("{date}T00:00:00+00:00")).ok())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(i64::MIN);
+    let date_to = input
+        .date_to
+        .as_deref()
+        .and_then(|date| DateTime::parse_from_rfc3339(&format!("{date}T23:59:59+00:00")).ok())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(i64::MAX);
+
+    let where_saved = if saved_only {
+        "AND (p.pinned = 1 OR p.note <> '' OR p.tags_json <> '[]')"
+    } else {
+        ""
+    };
+    let where_query = if query.is_empty() {
+        ""
+    } else {
+        "AND (lower(p.title) LIKE ?4 OR lower(p.url) LIKE ?4 OR lower(p.domain) LIKE ?4)"
+    };
+    let sql = format!(
+        r#"
+        SELECT v.id, p.id, s.id, s.browser, s.profile_name, p.title, p.url, p.domain,
+               v.visit_time_ms, p.pinned, p.tags_json, p.note, f.data_url
+        FROM visits v
+        JOIN pages p ON p.id = v.page_id
+        JOIN sources s ON s.id = v.source_id
+        LEFT JOIN favicons f ON f.domain = p.domain
+        WHERE s.excluded = 0 AND v.visit_time_ms BETWEEN ?1 AND ?2
+        {where_saved}
+        {where_query}
+        ORDER BY v.visit_time_ms DESC
+        LIMIT ?3
+        "#
+    );
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|error| format!("Failed to prepare history query: {error}"))?;
+    let mut rows = if query.is_empty() {
+        stmt.query(params![date_from, date_to, limit])
+    } else {
+        stmt.query(params![date_from, date_to, limit, like])
+    }
+    .map_err(|error| format!("Failed to query history: {error}"))?;
+
+    let mut visits = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("Failed to read history row: {error}"))?
+    {
+        let visit_time_ms: i64 = row.get(8).map_err(|error| error.to_string())?;
+        visits.push(VisitItem {
+            visit_id: row.get(0).map_err(|error| error.to_string())?,
+            page_id: row.get(1).map_err(|error| error.to_string())?,
+            source_id: row.get(2).map_err(|error| error.to_string())?,
+            browser: row.get(3).map_err(|error| error.to_string())?,
+            profile_name: row.get(4).map_err(|error| error.to_string())?,
+            title: row.get(5).map_err(|error| error.to_string())?,
+            url: row.get(6).map_err(|error| error.to_string())?,
+            domain: row.get(7).map_err(|error| error.to_string())?,
+            visit_time_ms,
+            visit_time: format_ms(visit_time_ms),
+            day: day_key(visit_time_ms),
+            session_key: String::new(),
+            pinned: row.get::<_, i64>(9).map_err(|error| error.to_string())? != 0,
+            tags: tags_from_json(row.get(10).map_err(|error| error.to_string())?),
+            note: row.get(11).map_err(|error| error.to_string())?,
+            favicon: row.get(12).map_err(|error| error.to_string())?,
+        });
+    }
+    let total = visits.len() as i64;
+    session_keys(&mut visits);
+    Ok(TimelineResponse { visits, total })
+}
+
+fn page_visits(conn: &Connection, page_id: i64, center_ms: Option<i64>) -> Result<Vec<VisitItem>, String> {
+    let (sql, value) = if let Some(ms) = center_ms {
+        (
+            r#"
+            SELECT v.id, p.id, s.id, s.browser, s.profile_name, p.title, p.url, p.domain,
+                   v.visit_time_ms, p.pinned, p.tags_json, p.note, f.data_url
+            FROM visits v
+            JOIN pages p ON p.id = v.page_id
+            JOIN sources s ON s.id = v.source_id
+            LEFT JOIN favicons f ON f.domain = p.domain
+            WHERE s.excluded = 0 AND v.visit_time_ms BETWEEN ?2 AND ?3
+            ORDER BY ABS(v.visit_time_ms - ?1), v.visit_time_ms DESC
+            LIMIT 36
+            "#,
+            ms,
+        )
+    } else {
+        (
+            r#"
+            SELECT v.id, p.id, s.id, s.browser, s.profile_name, p.title, p.url, p.domain,
+                   v.visit_time_ms, p.pinned, p.tags_json, p.note, f.data_url
+            FROM visits v
+            JOIN pages p ON p.id = v.page_id
+            JOIN sources s ON s.id = v.source_id
+            LEFT JOIN favicons f ON f.domain = p.domain
+            WHERE s.excluded = 0 AND p.id = ?1
+            ORDER BY v.visit_time_ms DESC
+            LIMIT 36
+            "#,
+            0,
+        )
+    };
+    let mut stmt = conn.prepare(sql).map_err(|error| error.to_string())?;
+    let mut rows = if let Some(ms) = center_ms {
+        stmt.query(params![value, ms - 45 * 60 * 1000, ms + 45 * 60 * 1000])
+    } else {
+        stmt.query(params![page_id])
+    }
+    .map_err(|error| error.to_string())?;
+
+    let mut visits = Vec::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let visit_time_ms: i64 = row.get(8).map_err(|error| error.to_string())?;
+        visits.push(VisitItem {
+            visit_id: row.get(0).map_err(|error| error.to_string())?,
+            page_id: row.get(1).map_err(|error| error.to_string())?,
+            source_id: row.get(2).map_err(|error| error.to_string())?,
+            browser: row.get(3).map_err(|error| error.to_string())?,
+            profile_name: row.get(4).map_err(|error| error.to_string())?,
+            title: row.get(5).map_err(|error| error.to_string())?,
+            url: row.get(6).map_err(|error| error.to_string())?,
+            domain: row.get(7).map_err(|error| error.to_string())?,
+            visit_time_ms,
+            visit_time: format_ms(visit_time_ms),
+            day: day_key(visit_time_ms),
+            session_key: String::new(),
+            pinned: row.get::<_, i64>(9).map_err(|error| error.to_string())? != 0,
+            tags: tags_from_json(row.get(10).map_err(|error| error.to_string())?),
+            note: row.get(11).map_err(|error| error.to_string())?,
+            favicon: row.get(12).map_err(|error| error.to_string())?,
+        });
+    }
+    session_keys(&mut visits);
+    Ok(visits)
+}
+
+#[tauri::command]
+fn init_app(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<AppSummary, String> {
+    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    let favicon_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM favicons", [], |row| row.get(0))
+        .unwrap_or(0);
+    if favicon_count == 0 {
+        let _ = refresh_favicons_from_sources(&app, &mut conn);
+    }
+    Ok(AppSummary {
+        db_path: db_path(&app)?.to_string_lossy().to_string(),
+        sources: list_sources_inner(&conn)?,
+        total_visits: conn
+            .query_row("SELECT COUNT(*) FROM visits", [], |row| row.get(0))
+            .unwrap_or(0),
+        total_pages: conn
+            .query_row("SELECT COUNT(*) FROM pages", [], |row| row.get(0))
+            .unwrap_or(0),
+        saved_count: conn
+            .query_row(
+                "SELECT COUNT(*) FROM pages WHERE pinned = 1 OR note <> '' OR tags_json <> '[]'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0),
+    })
+}
+
+#[tauri::command]
+fn detect_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileCandidate>, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    Ok(detect_profiles_inner(&conn))
+}
+
+#[tauri::command]
+fn pick_profile_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .set_title("Select a Chrome or Vivaldi profile folder")
+        .blocking_pick_folder();
+    selected
+        .map(|folder| {
+            folder
+                .into_path()
+                .map(|path| path.to_string_lossy().to_string())
+                .map_err(|error| format!("Failed to resolve selected folder: {error}"))
+        })
+        .transpose()
+}
+
+#[tauri::command]
+fn import_profile(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    profile_path: String,
+    browser: Option<String>,
+) -> Result<ImportReport, String> {
+    let profile = PathBuf::from(&profile_path);
+    let history = profile.join("History");
+    if !history.is_file() {
+        return Err("Selected folder does not contain a Chromium History file.".into());
+    }
+
+    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    let excluded: Option<String> = conn
+        .query_row(
+            "SELECT profile_path FROM excluded_profiles WHERE profile_path = ?1",
+            [&profile_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to check exclusions: {error}"))?;
+    if excluded.is_some() {
+        return Err("This profile is excluded. Remove the exclusion before importing it.".into());
+    }
+
+    let browser = browser.unwrap_or_else(|| browser_from_path(&profile));
+    let profile_name = profile_name(&profile);
+    conn.execute(
+        r#"
+        INSERT INTO sources (browser, profile_name, profile_path, history_path)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(profile_path) DO UPDATE SET
+            browser = excluded.browser,
+            profile_name = excluded.profile_name,
+            history_path = excluded.history_path
+        "#,
+        params![browser, profile_name, profile_path, history.to_string_lossy().to_string()],
+    )
+    .map_err(|error| format!("Failed to register source: {error}"))?;
+    let source_id: i64 = conn
+        .query_row(
+            "SELECT id FROM sources WHERE profile_path = ?1",
+            [&profile_path],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to resolve source id: {error}"))?;
+
+    let temp_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("Failed to resolve cache directory: {error}"))?;
+    fs::create_dir_all(&temp_dir).map_err(|error| format!("Failed to create cache directory: {error}"))?;
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0);
+    let copy_path = temp_dir.join(format!("history-import-{source_id}-{suffix}.sqlite"));
+    fs::copy(&history, &copy_path)
+        .map_err(|error| format!("Failed to copy browser History safely: {error}"))?;
+
+    let browser_conn = Connection::open_with_flags(&copy_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("Failed to open copied History database: {error}"))?;
+    let mut stmt = browser_conn
+        .prepare(
+            r#"
+            SELECT visits.id, urls.url, COALESCE(urls.title, ''), visits.visit_time,
+                   COALESCE(visits.transition, 0)
+            FROM visits
+            JOIN urls ON urls.id = visits.url
+            WHERE visits.visit_time > 0 AND urls.url <> ''
+            ORDER BY visits.visit_time ASC
+            "#,
+        )
+        .map_err(|error| format!("Failed to read Chromium history schema: {error}"))?;
+
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|error| format!("Failed to query copied History: {error}"))?;
+    let mut total_seen = 0usize;
+    let mut inserted_visits = 0usize;
+    let mut skipped_duplicates = 0usize;
+
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        total_seen += 1;
+        let browser_visit_id: i64 = row.get(0).map_err(|error| error.to_string())?;
+        let url: String = row.get(1).map_err(|error| error.to_string())?;
+        let title: String = row.get(2).map_err(|error| error.to_string())?;
+        let visit_time_ms = chrome_time_to_unix_ms(row.get::<_, i64>(3).map_err(|error| error.to_string())?);
+        let transition_code: i64 = row.get(4).map_err(|error| error.to_string())?;
+        let domain = domain_for(&url);
+        let normalized_url = normalize_url(&url);
+
+        tx.execute(
+            r#"
+            INSERT INTO pages (url, normalized_url, title, domain, first_visit_ms, last_visit_ms, visit_count)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0)
+            ON CONFLICT(url) DO UPDATE SET
+                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE pages.title END,
+                domain = CASE WHEN excluded.domain <> '' THEN excluded.domain ELSE pages.domain END,
+                first_visit_ms = MIN(COALESCE(pages.first_visit_ms, excluded.first_visit_ms), excluded.first_visit_ms),
+                last_visit_ms = MAX(COALESCE(pages.last_visit_ms, excluded.last_visit_ms), excluded.last_visit_ms)
+            "#,
+            params![url, normalized_url, title, domain, visit_time_ms],
+        )
+        .map_err(|error| format!("Failed to upsert page: {error}"))?;
+        let page_id: i64 = tx
+            .query_row("SELECT id FROM pages WHERE url = ?1", [&url], |row| row.get(0))
+            .map_err(|error| format!("Failed to resolve page id: {error}"))?;
+
+        let changed = tx
+            .execute(
+                r#"
+                INSERT OR IGNORE INTO visits
+                    (source_id, page_id, browser_visit_id, visit_time_ms, transition_code)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+                params![source_id, page_id, browser_visit_id, visit_time_ms, transition_code],
+            )
+            .map_err(|error| format!("Failed to insert visit: {error}"))?;
+        if changed == 0 {
+            skipped_duplicates += 1;
+        } else {
+            inserted_visits += 1;
+        }
+    }
+
+    let _favicons_imported = import_favicons(&tx, &profile, &temp_dir, source_id, suffix)?;
+
+    tx.execute(
+        r#"
+        UPDATE pages SET
+          visit_count = (SELECT COUNT(*) FROM visits WHERE visits.page_id = pages.id),
+          first_visit_ms = (SELECT MIN(visit_time_ms) FROM visits WHERE visits.page_id = pages.id),
+          last_visit_ms = (SELECT MAX(visit_time_ms) FROM visits WHERE visits.page_id = pages.id)
+        WHERE id IN (SELECT DISTINCT page_id FROM visits WHERE source_id = ?1)
+        "#,
+        [source_id],
+    )
+    .map_err(|error| format!("Failed to refresh page aggregates: {error}"))?;
+    tx.execute(
+        "UPDATE sources SET last_import_at = ?1 WHERE id = ?2",
+        params![now_rfc3339(), source_id],
+    )
+    .map_err(|error| format!("Failed to mark source imported: {error}"))?;
+    tx.commit().map_err(|error| format!("Failed to commit import: {error}"))?;
+
+    let _ = fs::remove_file(&copy_path);
+    Ok(ImportReport {
+        source: source_info(&conn, source_id)?,
+        copied_from: history.to_string_lossy().to_string(),
+        total_seen,
+        inserted_visits,
+        skipped_duplicates,
+    })
+}
+
+#[tauri::command]
+fn list_sources(state: tauri::State<'_, AppState>) -> Result<Vec<SourceInfo>, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    list_sources_inner(&conn)
+}
+
+#[tauri::command]
+fn set_source_excluded(
+    state: tauri::State<'_, AppState>,
+    source_id: i64,
+    excluded: bool,
+) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    conn.execute(
+        "UPDATE sources SET excluded = ?1 WHERE id = ?2",
+        params![if excluded { 1 } else { 0 }, source_id],
+    )
+    .map_err(|error| format!("Failed to update source: {error}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn delete_source(state: tauri::State<'_, AppState>, source_id: i64) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    conn.execute("DELETE FROM sources WHERE id = ?1", [source_id])
+        .map_err(|error| format!("Failed to delete source: {error}"))?;
+    conn.execute(
+        r#"
+        DELETE FROM pages
+        WHERE id NOT IN (SELECT DISTINCT page_id FROM visits)
+          AND pinned = 0 AND note = '' AND tags_json = '[]'
+        "#,
+        [],
+    )
+    .map_err(|error| format!("Failed to prune orphan pages: {error}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn exclude_profile(
+    state: tauri::State<'_, AppState>,
+    profile_path: String,
+    reason: Option<String>,
+) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO excluded_profiles (profile_path, reason) VALUES (?1, ?2)",
+        params![profile_path, reason.unwrap_or_default()],
+    )
+    .map_err(|error| format!("Failed to exclude profile: {error}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn remove_profile_exclusion(
+    state: tauri::State<'_, AppState>,
+    profile_path: String,
+) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    conn.execute("DELETE FROM excluded_profiles WHERE profile_path = ?1", [profile_path])
+        .map_err(|error| format!("Failed to remove exclusion: {error}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn search_history(
+    state: tauri::State<'_, AppState>,
+    input: SearchInput,
+) -> Result<TimelineResponse, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    visit_query(&conn, input)
+}
+
+#[tauri::command]
+fn get_page_detail(
+    state: tauri::State<'_, AppState>,
+    page_id: i64,
+) -> Result<PageDetail, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let page = conn
+        .query_row(
+            r#"
+            SELECT id, title, url, domain, visit_count, first_visit_ms, last_visit_ms,
+                   pinned, tags_json, note,
+                   (SELECT COUNT(DISTINCT source_id) FROM visits WHERE page_id = pages.id)
+            FROM pages WHERE id = ?1
+            "#,
+            [page_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, i64>(7)? != 0,
+                    tags_from_json(row.get::<_, String>(8)?),
+                    row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("Failed to read page detail: {error}"))?;
+    let center = page.6;
+    let nearby = page_visits(&conn, page_id, center)?;
+    let related = conn
+        .query_row("SELECT domain FROM pages WHERE id = ?1", [page_id], |row| row.get::<_, String>(0))
+        .ok()
+        .map(|domain| {
+            visit_query(
+                &conn,
+                SearchInput {
+                    query: Some(domain),
+                    date_from: None,
+                    date_to: None,
+                    saved_only: Some(false),
+                    limit: Some(18),
+                },
+            )
+            .map(|response| response.visits)
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    Ok(PageDetail {
+        page_id: page.0,
+        title: page.1,
+        url: page.2,
+        domain: page.3,
+        visit_count: page.4,
+        first_visit_ms: page.5,
+        first_visit: page.5.map(format_ms),
+        last_visit_ms: page.6,
+        last_visit: page.6.map(format_ms),
+        source_count: page.10,
+        pinned: page.7,
+        tags: page.8,
+        note: page.9,
+        nearby,
+        related,
+    })
+}
+
+#[tauri::command]
+fn update_page_meta(
+    state: tauri::State<'_, AppState>,
+    input: PageMetaInput,
+) -> Result<SavedItem, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let tags_json = json_from_tags(&input.tags)?;
+    conn.execute(
+        "UPDATE pages SET pinned = ?1, tags_json = ?2, note = ?3 WHERE id = ?4",
+        params![if input.pinned { 1 } else { 0 }, tags_json, input.note.trim(), input.page_id],
+    )
+    .map_err(|error| format!("Failed to save page metadata: {error}"))?;
+    saved_item(&conn, input.page_id)
+}
+
+fn saved_item(conn: &Connection, page_id: i64) -> Result<SavedItem, String> {
+    conn.query_row(
+        r#"
+        SELECT p.id, p.title, p.url, p.domain, p.pinned, p.tags_json, p.note,
+               p.first_visit_ms, p.last_visit_ms, p.visit_count, f.data_url
+        FROM pages p
+        LEFT JOIN favicons f ON f.domain = p.domain
+        WHERE p.id = ?1
+        "#,
+        [page_id],
+        |row| {
+            let first: Option<i64> = row.get(7)?;
+            let last: Option<i64> = row.get(8)?;
+            Ok(SavedItem {
+                page_id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                domain: row.get(3)?,
+                pinned: row.get::<_, i64>(4)? != 0,
+                tags: tags_from_json(row.get(5)?),
+                note: row.get(6)?,
+                first_visit: first.map(format_ms),
+                last_visit: last.map(format_ms),
+                visit_count: row.get(9)?,
+                favicon: row.get(10)?,
+            })
+        },
+    )
+    .map_err(|error| format!("Failed to read saved item: {error}"))
+}
+
+#[tauri::command]
+fn get_saved_context(state: tauri::State<'_, AppState>) -> Result<Vec<SavedItem>, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT id FROM pages
+            WHERE pinned = 1 OR note <> '' OR tags_json <> '[]'
+            ORDER BY pinned DESC, last_visit_ms DESC
+            "#,
+        )
+        .map_err(|error| error.to_string())?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    ids.into_iter().map(|id| saved_item(&conn, id)).collect()
+}
+
+#[tauri::command]
+fn list_sites(state: tauri::State<'_, AppState>) -> Result<Vec<SiteItem>, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT p.domain,
+                   COUNT(DISTINCT p.id) AS page_count,
+                   COUNT(v.id) AS visit_count,
+                   MIN(v.visit_time_ms) AS first_visit_ms,
+                   MAX(v.visit_time_ms) AS last_visit_ms,
+                   SUM(CASE WHEN p.pinned = 1 OR p.note <> '' OR p.tags_json <> '[]' THEN 1 ELSE 0 END) AS saved_count,
+                   COUNT(DISTINCT v.source_id) AS source_count,
+                   f.data_url
+            FROM pages p
+            JOIN visits v ON v.page_id = p.id
+            JOIN sources s ON s.id = v.source_id
+            LEFT JOIN favicons f ON f.domain = p.domain
+            WHERE s.excluded = 0 AND p.domain <> ''
+            GROUP BY p.domain
+            ORDER BY visit_count DESC, p.domain ASC
+            "#,
+        )
+        .map_err(|error| format!("Failed to prepare sites query: {error}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let domain: String = row.get(0)?;
+            let first: Option<i64> = row.get(3)?;
+            let last: Option<i64> = row.get(4)?;
+            Ok(SiteItem {
+                parent_domain: parent_domain_for(&domain),
+                domain,
+                page_count: row.get(1)?,
+                visit_count: row.get(2)?,
+                first_visit_ms: first,
+                first_visit: first.map(format_ms),
+                last_visit_ms: last,
+                last_visit: last.map(format_ms),
+                saved_count: row.get(5)?,
+                source_count: row.get(6)?,
+                favicon: row.get(7)?,
+            })
+        })
+        .map_err(|error| format!("Failed to read sites: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to map sites: {error}"))
+}
+
+#[tauri::command]
+fn context_packet(
+    state: tauri::State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let results = visit_query(
+        &conn,
+        SearchInput {
+            query: Some(query.clone()),
+            date_from: None,
+            date_to: None,
+            saved_only: Some(false),
+            limit: Some(limit.unwrap_or(20).clamp(5, 50)),
+        },
+    )?;
+    let saved = get_saved_context_from_conn(&conn, 20)?;
+    Ok(serde_json::json!({
+        "type": "chromium-history-context-packet",
+        "generatedAt": now_rfc3339(),
+        "query": query,
+        "policy": "Compact packet only. This is not a full history dump.",
+        "matches": results.visits,
+        "intentionalContext": saved
+    }))
+}
+
+fn get_saved_context_from_conn(conn: &Connection, limit: i64) -> Result<Vec<SavedItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT id FROM pages
+            WHERE pinned = 1 OR note <> '' OR tags_json <> '[]'
+            ORDER BY pinned DESC, last_visit_ms DESC
+            LIMIT ?1
+            "#,
+        )
+        .map_err(|error| error.to_string())?;
+    let ids = stmt
+        .query_map([limit], |row| row.get::<_, i64>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    ids.into_iter().map(|id| saved_item(conn, id)).collect()
+}
+
+#[tauri::command]
+fn export_context_packet(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    query: String,
+) -> Result<String, String> {
+    let packet = context_packet(state, query.clone(), Some(30))?;
+    let dir = export_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|error| format!("Failed to create export directory: {error}"))?;
+    let safe_query: String = query
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(36)
+        .collect();
+    let name = if safe_query.is_empty() { "context".into() } else { safe_query };
+    let path = dir.join(format!("history-context-{name}-{}.json", Utc::now().format("%Y%m%d%H%M%S")));
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&packet).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("Failed to write export: {error}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn local_interface_info(app: AppHandle) -> Result<LocalInterfaceInfo, String> {
+    Ok(LocalInterfaceInfo {
+        db_path: db_path(&app)?.to_string_lossy().to_string(),
+        export_dir: export_dir(&app)?.to_string_lossy().to_string(),
+        read_only_queries: vec![
+            "search_history({ query, dateFrom, dateTo, savedOnly, limit })".into(),
+            "get_page_detail(pageId)".into(),
+            "get_saved_context()".into(),
+            "context_packet(query, limit)".into(),
+            "export_context_packet(query)".into(),
+        ],
+        note: "Use compact, query-scoped context packets. Do not send the full local history by default.".into(),
+    })
+}
+
+#[tauri::command]
+fn create_agent_request(
+    state: tauri::State<'_, AppState>,
+    input: AgentRequestInput,
+) -> Result<AgentRequest, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let suggested = serde_json::to_string(&input.suggested_paths).map_err(|error| error.to_string())?;
+    conn.execute(
+        r#"
+        INSERT INTO agent_requests (title, mode, purpose, suggested_paths_json, access)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        "#,
+        params![input.title, input.mode, input.purpose, suggested, input.access],
+    )
+    .map_err(|error| format!("Failed to create agent request: {error}"))?;
+    agent_request(&conn, conn.last_insert_rowid())
+}
+
+#[tauri::command]
+fn list_agent_requests(state: tauri::State<'_, AppState>) -> Result<Vec<AgentRequest>, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM agent_requests ORDER BY created_at DESC LIMIT 50")
+        .map_err(|error| error.to_string())?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    ids.into_iter().map(|id| agent_request(&conn, id)).collect()
+}
+
+#[tauri::command]
+fn resolve_agent_request(
+    state: tauri::State<'_, AppState>,
+    request_id: i64,
+    selected_paths: Vec<String>,
+    approved: bool,
+) -> Result<AgentRequest, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let selected = serde_json::to_string(&selected_paths).map_err(|error| error.to_string())?;
+    let status = if approved { "approved" } else { "rejected" };
+    conn.execute(
+        r#"
+        UPDATE agent_requests
+        SET selected_paths_json = ?1, status = ?2, resolved_at = ?3
+        WHERE id = ?4
+        "#,
+        params![selected, status, now_rfc3339(), request_id],
+    )
+    .map_err(|error| format!("Failed to resolve agent request: {error}"))?;
+    agent_request(&conn, request_id)
+}
+
+fn agent_request(conn: &Connection, id: i64) -> Result<AgentRequest, String> {
+    conn.query_row(
+        r#"
+        SELECT id, title, mode, purpose, suggested_paths_json, access, status,
+               selected_paths_json, created_at, resolved_at
+        FROM agent_requests WHERE id = ?1
+        "#,
+        [id],
+        |row| {
+            let suggested: String = row.get(4)?;
+            let selected: String = row.get(7)?;
+            Ok(AgentRequest {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                mode: row.get(2)?,
+                purpose: row.get(3)?,
+                suggested_paths: serde_json::from_str(&suggested).unwrap_or_default(),
+                access: row.get(5)?,
+                status: row.get(6)?,
+                selected_paths: serde_json::from_str(&selected).unwrap_or_default(),
+                created_at: row.get(8)?,
+                resolved_at: row.get(9)?,
+            })
+        },
+    )
+    .map_err(|error| format!("Failed to read agent request: {error}"))
+}
+
+#[cfg(windows)]
+fn apply_dark_titlebar(app: &tauri::App) {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    };
+
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(handle) = window.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(handle.0 as _);
+    let caption = COLORREF(0x0014_1210);
+    let text = COLORREF(0x00f1_f0_ec);
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &caption as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &text as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            apply_dark_titlebar(app);
+            let conn = open_app_db(app.handle())?;
+            app.manage(AppState { db: Mutex::new(conn) });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            context_packet,
+            create_agent_request,
+            delete_source,
+            detect_profiles,
+            exclude_profile,
+            export_context_packet,
+            get_page_detail,
+            get_saved_context,
+            import_profile,
+            init_app,
+            list_agent_requests,
+            list_sites,
+            list_sources,
+            local_interface_info,
+            pick_profile_folder,
+            remove_profile_exclusion,
+            resolve_agent_request,
+            search_history,
+            set_source_excluded,
+            update_page_meta
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
