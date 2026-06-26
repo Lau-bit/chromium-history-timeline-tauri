@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -194,6 +194,45 @@ struct LocalInterfaceInfo {
     note: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmDefaults {
+    default_range_days: i64,
+    max_matches: i64,
+    saved_context_limit: i64,
+    top_domains_limit: i64,
+    peak_sensitivity: i64,
+    detail_level: String,
+    include_matches_by_default: bool,
+    include_saved_context: bool,
+    include_activity_patterns: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmDefaultsInput {
+    default_range_days: Option<i64>,
+    max_matches: Option<i64>,
+    saved_context_limit: Option<i64>,
+    top_domains_limit: Option<i64>,
+    peak_sensitivity: Option<i64>,
+    detail_level: Option<String>,
+    include_matches_by_default: Option<bool>,
+    include_saved_context: Option<bool>,
+    include_activity_patterns: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmContextInput {
+    query: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    limit: Option<i64>,
+    include_matches: Option<bool>,
+    detail_level: Option<String>,
+}
+
 fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
@@ -288,6 +327,11 @@ fn init_db(conn: &Connection) -> Result<(), String> {
             icon_url TEXT NOT NULL DEFAULT '',
             data_url TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS llm_interface_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_pages_search ON pages(title, url, domain);
@@ -1283,13 +1327,488 @@ fn get_saved_context_from_conn(conn: &Connection, limit: i64) -> Result<Vec<Save
     ids.into_iter().map(|id| saved_item(conn, id)).collect()
 }
 
+fn default_llm_defaults() -> LlmDefaults {
+    LlmDefaults {
+        default_range_days: 30,
+        max_matches: 40,
+        saved_context_limit: 12,
+        top_domains_limit: 12,
+        peak_sensitivity: 62,
+        detail_level: "domains".into(),
+        include_matches_by_default: false,
+        include_saved_context: true,
+        include_activity_patterns: true,
+    }
+}
+
+fn clamp_llm_defaults(input: LlmDefaults) -> LlmDefaults {
+    let detail_level = match input.detail_level.as_str() {
+        "summary" | "domains" | "titles" | "urls" | "full" => input.detail_level,
+        _ => "domains".into(),
+    };
+    LlmDefaults {
+        default_range_days: input.default_range_days.clamp(1, 3650),
+        max_matches: input.max_matches.clamp(0, 500),
+        saved_context_limit: input.saved_context_limit.clamp(0, 100),
+        top_domains_limit: input.top_domains_limit.clamp(3, 50),
+        peak_sensitivity: input.peak_sensitivity.clamp(30, 90),
+        detail_level,
+        include_matches_by_default: input.include_matches_by_default,
+        include_saved_context: input.include_saved_context,
+        include_activity_patterns: input.include_activity_patterns,
+    }
+}
+
+fn read_llm_defaults(conn: &Connection) -> LlmDefaults {
+    let default = default_llm_defaults();
+    let Ok(value) = conn.query_row(
+        "SELECT value FROM llm_interface_settings WHERE key = 'defaults'",
+        [],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return default;
+    };
+    serde_json::from_str::<LlmDefaults>(&value)
+        .map(clamp_llm_defaults)
+        .unwrap_or(default)
+}
+
+fn write_llm_defaults(conn: &Connection, defaults: &LlmDefaults) -> Result<(), String> {
+    let value = serde_json::to_string(defaults).map_err(|error| error.to_string())?;
+    conn.execute(
+        r#"
+        INSERT INTO llm_interface_settings (key, value)
+        VALUES ('defaults', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        [value],
+    )
+    .map_err(|error| format!("Failed to save LLM defaults: {error}"))?;
+    Ok(())
+}
+
+fn merge_llm_defaults(current: LlmDefaults, input: LlmDefaultsInput) -> LlmDefaults {
+    clamp_llm_defaults(LlmDefaults {
+        default_range_days: input.default_range_days.unwrap_or(current.default_range_days),
+        max_matches: input.max_matches.unwrap_or(current.max_matches),
+        saved_context_limit: input.saved_context_limit.unwrap_or(current.saved_context_limit),
+        top_domains_limit: input.top_domains_limit.unwrap_or(current.top_domains_limit),
+        peak_sensitivity: input.peak_sensitivity.unwrap_or(current.peak_sensitivity),
+        detail_level: input.detail_level.unwrap_or(current.detail_level),
+        include_matches_by_default: input
+            .include_matches_by_default
+            .unwrap_or(current.include_matches_by_default),
+        include_saved_context: input.include_saved_context.unwrap_or(current.include_saved_context),
+        include_activity_patterns: input
+            .include_activity_patterns
+            .unwrap_or(current.include_activity_patterns),
+    })
+}
+
+fn default_date_from(defaults: &LlmDefaults) -> String {
+    let today = Local::now().date_naive();
+    let first = today - Duration::days(defaults.default_range_days.saturating_sub(1));
+    first.format("%Y-%m-%d").to_string()
+}
+
+fn llm_search_input(input: &LlmContextInput, defaults: &LlmDefaults, limit: i64) -> SearchInput {
+    SearchInput {
+        query: input.query.clone(),
+        date_from: input.date_from.clone().or_else(|| Some(default_date_from(defaults))),
+        date_to: input.date_to.clone(),
+        saved_only: Some(false),
+        limit: Some(limit),
+    }
+}
+
+fn category_for_visit(visit: &VisitItem) -> &'static str {
+    let value = format!("{} {} {}", visit.domain, visit.title, visit.url).to_lowercase();
+    if visit.pinned || !visit.note.is_empty() || !visit.tags.is_empty() {
+        "saved"
+    } else if value.contains("github")
+        || value.contains("gitlab")
+        || value.contains("stackoverflow")
+        || value.contains("localhost")
+        || value.contains("developer")
+        || value.contains("docs.")
+        || value.contains("npmjs")
+        || value.contains("crates.io")
+        || value.contains("tauri")
+    {
+        "development"
+    } else if value.contains("youtube")
+        || value.contains("netflix")
+        || value.contains("spotify")
+        || value.contains("deezer")
+        || value.contains("twitch")
+        || value.contains("video")
+    {
+        "media"
+    } else if value.contains("google")
+        || value.contains("duckduckgo")
+        || value.contains("bing")
+        || value.contains("search")
+        || value.contains("chatgpt")
+        || value.contains("claude")
+    {
+        "search"
+    } else if value.contains("amazon")
+        || value.contains("ebay")
+        || value.contains("shop")
+        || value.contains("store")
+        || value.contains("cart")
+        || value.contains("bank")
+        || value.contains("paypal")
+    {
+        "shopping_finance"
+    } else {
+        "other"
+    }
+}
+
+fn compact_visit_json(visit: &VisitItem, detail_level: &str) -> serde_json::Value {
+    match detail_level {
+        "summary" => serde_json::json!({
+            "visitTime": visit.visit_time,
+            "day": visit.day,
+            "domain": visit.domain,
+            "category": category_for_visit(visit)
+        }),
+        "titles" => serde_json::json!({
+            "visitTime": visit.visit_time,
+            "day": visit.day,
+            "domain": visit.domain,
+            "title": visit.title,
+            "category": category_for_visit(visit)
+        }),
+        "urls" | "full" => serde_json::json!({
+            "visitTime": visit.visit_time,
+            "day": visit.day,
+            "domain": visit.domain,
+            "title": visit.title,
+            "url": visit.url,
+            "browser": visit.browser,
+            "profileName": visit.profile_name,
+            "category": category_for_visit(visit),
+            "pinned": visit.pinned,
+            "tags": visit.tags,
+            "note": if detail_level == "full" { visit.note.clone() } else { String::new() }
+        }),
+        _ => serde_json::json!({
+            "visitTime": visit.visit_time,
+            "day": visit.day,
+            "domain": visit.domain,
+            "browser": visit.browser,
+            "category": category_for_visit(visit)
+        }),
+    }
+}
+
+fn hour_for_ms(ms: i64) -> usize {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.with_timezone(&Local).hour() as usize)
+        .unwrap_or(0)
+}
+
+fn weekday_for_ms(ms: i64) -> usize {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.with_timezone(&Local).weekday().num_days_from_monday() as usize)
+        .unwrap_or(0)
+}
+
+fn activity_patterns_json(visits: &[VisitItem], sensitivity: i64) -> serde_json::Value {
+    let mut hourly = [0i64; 24];
+    let mut weekdays = [0i64; 7];
+    let mut day_counts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut sessions: BTreeMap<String, i64> = BTreeMap::new();
+    for visit in visits {
+        hourly[hour_for_ms(visit.visit_time_ms)] += 1;
+        weekdays[weekday_for_ms(visit.visit_time_ms)] += 1;
+        *day_counts.entry(visit.day.clone()).or_insert(0) += 1;
+        *sessions.entry(visit.session_key.clone()).or_insert(0) += 1;
+    }
+
+    let smoothed: Vec<f64> = hourly
+        .iter()
+        .enumerate()
+        .map(|(hour, count)| {
+            *count as f64
+                + hourly[(hour + 23) % 24] as f64 * 0.35
+                + hourly[(hour + 1) % 24] as f64 * 0.35
+        })
+        .collect();
+    let max_smoothed = smoothed.iter().copied().fold(1.0_f64, f64::max);
+    let threshold = max_smoothed * (sensitivity.clamp(30, 90) as f64 / 100.0);
+    let mut peak_windows: Vec<serde_json::Value> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut raw = 0i64;
+    for hour in 0..24 {
+        let is_peak = smoothed[hour] >= threshold && hourly[hour] > 0;
+        if is_peak {
+            if start.is_none() {
+                start = Some(hour);
+                raw = 0;
+            }
+            raw += hourly[hour];
+        }
+        if (!is_peak || hour == 23) && start.is_some() {
+            let end = if is_peak && hour == 23 { hour } else { hour.saturating_sub(1) };
+            let begin = start.take().unwrap_or(0);
+            peak_windows.push(serde_json::json!({
+                "startHour": begin,
+                "endHour": end,
+                "label": format!("{:02}:00-{:02}:00", begin, (end + 1) % 24),
+                "visits": raw
+            }));
+        }
+    }
+
+    let active_days = day_counts.len() as i64;
+    let average_daily_visits = if active_days > 0 {
+        visits.len() as f64 / active_days as f64
+    } else {
+        0.0
+    };
+    let busiest_days: Vec<_> = day_counts
+        .iter()
+        .map(|(day, count)| serde_json::json!({ "day": day, "visits": count }))
+        .rev()
+        .take(10)
+        .collect();
+
+    serde_json::json!({
+        "hourlyDistribution": hourly,
+        "weekdayDistributionMondayFirst": weekdays,
+        "peakWindows": peak_windows,
+        "activeDays": active_days,
+        "averageDailyVisits": (average_daily_visits * 10.0).round() / 10.0,
+        "sessionCount": sessions.len(),
+        "averageVisitsPerSession": if sessions.is_empty() { 0.0 } else { ((visits.len() as f64 / sessions.len() as f64) * 10.0).round() / 10.0 },
+        "busiestDays": busiest_days,
+        "activityLevel": if visits.len() > 1000 { "high" } else if visits.len() > 300 { "elevated" } else if visits.len() > 60 { "normal" } else { "low" }
+    })
+}
+
+fn history_summary_json(visits: &[VisitItem], defaults: &LlmDefaults) -> serde_json::Value {
+    let mut domains: HashMap<String, (i64, std::collections::HashSet<i64>)> = HashMap::new();
+    let mut parents: HashMap<String, i64> = HashMap::new();
+    let mut categories: HashMap<String, i64> = HashMap::new();
+    let mut days = std::collections::HashSet::new();
+    let mut pages = std::collections::HashSet::new();
+    for visit in visits {
+        days.insert(visit.day.clone());
+        pages.insert(visit.page_id);
+        let domain = if visit.domain.is_empty() { "unknown".into() } else { visit.domain.clone() };
+        let item = domains.entry(domain.clone()).or_insert_with(|| (0, std::collections::HashSet::new()));
+        item.0 += 1;
+        item.1.insert(visit.page_id);
+        *parents.entry(parent_domain_for(&domain)).or_insert(0) += 1;
+        *categories.entry(category_for_visit(visit).into()).or_insert(0) += 1;
+    }
+
+    let mut domain_rows: Vec<_> = domains
+        .into_iter()
+        .map(|(domain, (visits, pages))| serde_json::json!({ "domain": domain, "visits": visits, "pages": pages.len() }))
+        .collect();
+    domain_rows.sort_by(|a, b| b["visits"].as_i64().cmp(&a["visits"].as_i64()));
+    domain_rows.truncate(defaults.top_domains_limit as usize);
+
+    let mut parent_rows: Vec<_> = parents
+        .into_iter()
+        .map(|(domain, visits)| serde_json::json!({ "domain": domain, "visits": visits }))
+        .collect();
+    parent_rows.sort_by(|a, b| b["visits"].as_i64().cmp(&a["visits"].as_i64()));
+    parent_rows.truncate(defaults.top_domains_limit as usize);
+
+    let mut category_rows: Vec<_> = categories
+        .into_iter()
+        .map(|(category, visits)| serde_json::json!({ "category": category, "visits": visits }))
+        .collect();
+    category_rows.sort_by(|a, b| b["visits"].as_i64().cmp(&a["visits"].as_i64()));
+
+    serde_json::json!({
+        "representedVisits": visits.len(),
+        "activeDays": days.len(),
+        "uniquePages": pages.len(),
+        "topDomains": domain_rows,
+        "topParentDomains": parent_rows,
+        "categories": category_rows
+    })
+}
+
+fn llm_packet_from_visits(
+    conn: &Connection,
+    input: LlmContextInput,
+    defaults: LlmDefaults,
+) -> Result<serde_json::Value, String> {
+    let include_matches = input
+        .include_matches
+        .unwrap_or(defaults.include_matches_by_default);
+    let detail_level = input
+        .detail_level
+        .clone()
+        .unwrap_or_else(|| defaults.detail_level.clone());
+    let limit = input.limit.unwrap_or(defaults.max_matches).clamp(0, defaults.max_matches.max(0));
+    let summary_limit = 5000.max(limit);
+    let summary_response = visit_query(conn, llm_search_input(&input, &defaults, summary_limit))?;
+    let match_response = if include_matches && limit > 0 {
+        Some(visit_query(conn, llm_search_input(&input, &defaults, limit))?)
+    } else {
+        None
+    };
+    let saved = if defaults.include_saved_context && defaults.saved_context_limit > 0 {
+        get_saved_context_from_conn(conn, defaults.saved_context_limit)?
+    } else {
+        Vec::new()
+    };
+    let matches: Vec<_> = match_response
+        .as_ref()
+        .map(|response| {
+            response
+                .visits
+                .iter()
+                .map(|visit| compact_visit_json(visit, &detail_level))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(serde_json::json!({
+        "type": "chromium-history-llm-context-packet",
+        "generatedAt": now_rfc3339(),
+        "policy": {
+            "summaryFirst": true,
+            "fullHistoryDump": false,
+            "detailLevel": detail_level,
+            "matchesIncluded": include_matches,
+            "maxMatches": defaults.max_matches
+        },
+        "query": {
+            "text": input.query.unwrap_or_default(),
+            "dateFrom": input.date_from.unwrap_or_else(|| default_date_from(&defaults)),
+            "dateTo": input.date_to,
+            "defaultRangeDays": defaults.default_range_days
+        },
+        "summary": history_summary_json(&summary_response.visits, &defaults),
+        "activity": if defaults.include_activity_patterns {
+            activity_patterns_json(&summary_response.visits, defaults.peak_sensitivity)
+        } else {
+            serde_json::Value::Null
+        },
+        "matches": matches,
+        "intentionalContext": saved,
+        "availableFollowups": [
+            "llm_history_summary(input)",
+            "llm_activity_patterns(input)",
+            "llm_history_slice(input)",
+            "llm_context_packet(input)"
+        ]
+    }))
+}
+
+#[tauri::command]
+fn get_llm_defaults(state: tauri::State<'_, AppState>) -> Result<LlmDefaults, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    Ok(read_llm_defaults(&conn))
+}
+
+#[tauri::command]
+fn update_llm_defaults(
+    state: tauri::State<'_, AppState>,
+    input: LlmDefaultsInput,
+) -> Result<LlmDefaults, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let defaults = merge_llm_defaults(read_llm_defaults(&conn), input);
+    write_llm_defaults(&conn, &defaults)?;
+    Ok(defaults)
+}
+
+#[tauri::command]
+fn llm_context_packet(
+    state: tauri::State<'_, AppState>,
+    input: LlmContextInput,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let defaults = read_llm_defaults(&conn);
+    llm_packet_from_visits(&conn, input, defaults)
+}
+
+#[tauri::command]
+fn llm_history_summary(
+    state: tauri::State<'_, AppState>,
+    input: LlmContextInput,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let defaults = read_llm_defaults(&conn);
+    let response = visit_query(&conn, llm_search_input(&input, &defaults, 5000))?;
+    Ok(history_summary_json(&response.visits, &defaults))
+}
+
+#[tauri::command]
+fn llm_activity_patterns(
+    state: tauri::State<'_, AppState>,
+    input: LlmContextInput,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let defaults = read_llm_defaults(&conn);
+    let response = visit_query(&conn, llm_search_input(&input, &defaults, 5000))?;
+    Ok(activity_patterns_json(&response.visits, defaults.peak_sensitivity))
+}
+
+#[tauri::command]
+fn llm_history_slice(
+    state: tauri::State<'_, AppState>,
+    input: LlmContextInput,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let defaults = read_llm_defaults(&conn);
+    let detail_level = input
+        .detail_level
+        .clone()
+        .unwrap_or_else(|| defaults.detail_level.clone());
+    let limit = input.limit.unwrap_or(defaults.max_matches).clamp(0, defaults.max_matches);
+    if limit == 0 {
+        return Ok(serde_json::json!({
+            "type": "chromium-history-llm-slice",
+            "generatedAt": now_rfc3339(),
+            "detailLevel": detail_level,
+            "summary": history_summary_json(&[], &defaults),
+            "activity": activity_patterns_json(&[], defaults.peak_sensitivity),
+            "visits": []
+        }));
+    }
+    let response = visit_query(&conn, llm_search_input(&input, &defaults, limit))?;
+    Ok(serde_json::json!({
+        "type": "chromium-history-llm-slice",
+        "generatedAt": now_rfc3339(),
+        "detailLevel": detail_level,
+        "summary": history_summary_json(&response.visits, &defaults),
+        "activity": activity_patterns_json(&response.visits, defaults.peak_sensitivity),
+        "visits": response.visits.iter().map(|visit| compact_visit_json(visit, &detail_level)).collect::<Vec<_>>()
+    }))
+}
+
 #[tauri::command]
 fn export_context_packet(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     query: String,
 ) -> Result<String, String> {
-    let packet = context_packet(state, query.clone(), Some(30))?;
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let defaults = read_llm_defaults(&conn);
+    let packet = llm_packet_from_visits(
+        &conn,
+        LlmContextInput {
+            query: Some(query.clone()),
+            date_from: None,
+            date_to: None,
+            limit: None,
+            include_matches: None,
+            detail_level: None,
+        },
+        defaults,
+    )?;
     let dir = export_dir(&app)?;
     fs::create_dir_all(&dir).map_err(|error| format!("Failed to create export directory: {error}"))?;
     let safe_query: String = query
@@ -1319,6 +1838,12 @@ fn local_interface_info(app: AppHandle) -> Result<LocalInterfaceInfo, String> {
             "search_history({ query, dateFrom, dateTo, savedOnly, limit })".into(),
             "get_page_detail(pageId)".into(),
             "get_saved_context()".into(),
+            "get_llm_defaults()".into(),
+            "update_llm_defaults(input)".into(),
+            "llm_history_summary(input)".into(),
+            "llm_activity_patterns(input)".into(),
+            "llm_history_slice(input)".into(),
+            "llm_context_packet(input)".into(),
             "context_packet(query, limit)".into(),
             "export_context_packet(query)".into(),
         ],
@@ -1472,11 +1997,17 @@ pub fn run() {
             list_sites,
             list_sources,
             local_interface_info,
+            get_llm_defaults,
+            llm_activity_patterns,
+            llm_context_packet,
+            llm_history_slice,
+            llm_history_summary,
             pick_profile_folder,
             remove_profile_exclusion,
             resolve_agent_request,
             search_history,
             set_source_excluded,
+            update_llm_defaults,
             update_page_meta
         ])
         .run(tauri::generate_context!())

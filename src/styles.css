@@ -79,6 +79,40 @@ select {
   padding: 7px 9px;
 }
 
+input[type="date"] {
+  color-scheme: dark;
+  color: #ffffff;
+  padding-right: 34px;
+  background-color: #15191b;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2v4'/%3E%3Cpath d='M16 2v4'/%3E%3Crect x='3' y='4' width='18' height='18' rx='2'/%3E%3Cpath d='M3 10h18'/%3E%3Cpath d='M8 14h.01'/%3E%3Cpath d='M12 14h.01'/%3E%3Cpath d='M16 14h.01'/%3E%3Cpath d='M8 18h.01'/%3E%3Cpath d='M12 18h.01'/%3E%3Cpath d='M16 18h.01'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 17px 17px;
+}
+
+input[type="date"]::-webkit-calendar-picker-indicator {
+  cursor: pointer;
+  opacity: 0;
+}
+
+input[type="date"]::-webkit-calendar-picker-indicator:hover {
+  opacity: 0;
+}
+
+input[type="date"]::-webkit-datetime-edit,
+input[type="date"]::-webkit-datetime-edit-fields-wrapper,
+input[type="date"]::-webkit-datetime-edit-text,
+input[type="date"]::-webkit-datetime-edit-month-field,
+input[type="date"]::-webkit-datetime-edit-day-field,
+input[type="date"]::-webkit-datetime-edit-year-field {
+  color: #ffffff;
+}
+
+input[type="date"]::-webkit-inner-spin-button,
+input[type="date"]::-webkit-clear-button {
+  filter: invert(1) grayscale(1) brightness(2);
+}
+
 textarea {
   min-height: 78px;
   resize: vertical;
@@ -434,6 +468,41 @@ a {
 .timeline {
   display: grid;
   gap: 14px;
+}
+
+.timeline-pager {
+  position: sticky;
+  top: -10px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 38px;
+  margin: -2px 0 10px;
+  padding: 6px 10px;
+  border: 1px solid #273031;
+  border-radius: 8px;
+  background: rgba(18, 23, 24, 0.96);
+  backdrop-filter: blur(10px);
+}
+
+.timeline-pager button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  font-size: 22px;
+  line-height: 1;
+}
+
+.timeline-pager span {
+  min-width: 150px;
+  color: #cfe1dd;
+  font-size: 13px;
+  text-align: center;
 }
 
 .timeline-2d {
@@ -1298,9 +1367,39 @@ code {
   margin: 0;
 }
 
-.packet-row {
+.llm-options {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #2a3233;
+  border-radius: 8px;
+  background: #111617;
+}
+
+.llm-options label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  color: #a1aba9;
+}
+
+.llm-options label:not(.check) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.llm-options .check {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.llm-options button {
+  align-self: end;
+}
+
+.packet-controls {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 140px 140px 160px auto auto;
   gap: 8px;
 }
 

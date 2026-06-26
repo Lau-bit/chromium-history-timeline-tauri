@@ -3,6 +3,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 
 const app = document.querySelector("#app");
+const DAY_TIMELINE_PAGE_SIZE = 14;
+const DAY_TIMELINE_PAGE_STEP = 10;
+const LONG_TIMELINE_PAGE_SIZE = 12;
 
 const state = {
   tab: "timeline",
@@ -16,9 +19,11 @@ const state = {
   saved: [],
   sites: [],
   agentRequests: [],
+  llmDefaults: null,
   status: "Ready",
   filters: { query: "", dateFrom: "", dateTo: "", savedOnly: false, browser: "all", category: "all", domainKind: "all", limit: 700 },
   settings: { showFavicons: true, persistentLabels: false, density: "comfortable", laneCount: 7, jitter: true, colorBy: "domain", peakHours: false, peakSensitivity: 62 },
+  timelinePage: { "2d": 0, list: 0, day: 0, week: 0, month: 0 },
   siteView: { query: "", sort: "visits", dir: "desc" }
 };
 
@@ -33,47 +38,47 @@ app.innerHTML = `
         <div class="searchbox">
           <input id="search" placeholder="Search title, URL, domain, date..." />
         </div>
-        <input id="date-from" type="date" title="From date" />
-        <input id="date-to" type="date" title="To date" />
-        <label class="check"><input id="saved-only" type="checkbox" /> saved</label>
+        <input id="date-from" type="date" title="Filter visits from this date" />
+        <input id="date-to" type="date" title="Filter visits through this date" />
+        <label class="check" title="Show only pages you intentionally saved: pinned pages, tagged pages, or pages with notes."><input id="saved-only" type="checkbox" /> saved</label>
         <div class="mode-toggle" aria-label="Timeline mode">
-          <button data-timeline-mode="2d" class="active">2D</button>
-          <button data-timeline-mode="day">Day</button>
-          <button data-timeline-mode="week">Week</button>
-          <button data-timeline-mode="month">Month</button>
-          <button data-timeline-mode="list">List</button>
+          <button data-timeline-mode="2d" class="active" title="Daily 2D graph with one fixed 00-24 scale per day">2D</button>
+          <button data-timeline-mode="day" title="Daily summary cards with activity visualizations">Day</button>
+          <button data-timeline-mode="week" title="Weekly summary cards, paged 12 weeks at a time">Week</button>
+          <button data-timeline-mode="month" title="Monthly summary cards, paged 12 months at a time">Month</button>
+          <button data-timeline-mode="list" title="Chronological visit list grouped by day and session">List</button>
         </div>
-        <button id="run-search">Search</button>
-        <button id="refresh">Refresh</button>
+        <button id="run-search" title="Run the current search and date filters">Search</button>
+        <button id="refresh" title="Refresh imported source summaries and rerun the current search">Refresh</button>
       </div>
       <div class="ribbon-row">
         <nav class="tabs" aria-label="History browser sections">
-          <button data-tab="timeline" class="active">Timeline</button>
-          <button data-tab="saved">Saved Context</button>
-          <button data-tab="sites">Sites</button>
-          <button data-tab="sources">Sources</button>
-          <button data-tab="agent">Agent Requests</button>
-          <button data-tab="interface">Local Interface</button>
+          <button data-tab="timeline" class="active" title="Browse visits over time">Timeline</button>
+          <button data-tab="saved" title="Pages with pins, tags, or notes">Saved Context</button>
+          <button data-tab="sites" title="All domains and subdomains, grouped and sortable">Sites</button>
+          <button data-tab="sources" title="Imported browser profiles and source controls">Sources</button>
+          <button data-tab="agent" title="Reusable local agent permission/request workflow">Agent Requests</button>
+          <button data-tab="interface" title="Local JSON context packet interface">Local Interface</button>
         </nav>
         <div class="ribbon-tools">
           <details class="ribbon-panel">
-            <summary>Import</summary>
+            <summary title="Import Chrome or Vivaldi profile history">Import</summary>
             <div class="ribbon-panel-body">
               <div class="stack">
-                <button id="detect-profiles">Detect Chrome/Vivaldi</button>
-                <button id="pick-profile">Select Profile Folder</button>
+                <button id="detect-profiles" title="Find Chrome and Vivaldi profiles on this Windows account">Detect Chrome/Vivaldi</button>
+                <button id="pick-profile" title="Manually choose a Chromium profile folder containing a History file">Select Profile Folder</button>
               </div>
               <div id="profile-list" class="profile-list"></div>
             </div>
           </details>
           <details class="ribbon-panel">
-            <summary>Database</summary>
+            <summary title="Counts for the local app database">Database</summary>
             <div class="ribbon-panel-body">
               <dl id="summary" class="summary"></dl>
             </div>
           </details>
           <details class="ribbon-panel">
-            <summary>Filters</summary>
+            <summary title="Additional filtering and categorization controls">Filters</summary>
             <div class="ribbon-panel-body ribbon-form">
               <label>Browser
                 <select id="filter-browser">
@@ -102,7 +107,7 @@ app.innerHTML = `
             </div>
           </details>
           <details class="ribbon-panel">
-            <summary>Settings</summary>
+            <summary title="Timeline display and graph behavior settings">Settings</summary>
             <div class="ribbon-panel-body ribbon-form">
               <label class="check"><input id="setting-favicons" type="checkbox" checked /> site icons on graph</label>
               <label class="check"><input id="setting-labels" type="checkbox" /> persistent graph labels</label>
@@ -264,8 +269,8 @@ function renderProfiles() {
         <span>${escapeHtml(profile.path)}</span>
       </div>
       <div class="row-actions">
-        <button data-import-profile="${index}" ${profile.excluded ? "disabled" : ""}>Import</button>
-        <button data-toggle-exclusion="${index}">${profile.excluded ? "Allow" : "Exclude"}</button>
+        <button data-import-profile="${index}" ${profile.excluded ? "disabled" : ""} title="Copy and import this profile's local browser history into the app database">Import</button>
+        <button data-toggle-exclusion="${index}" title="${profile.excluded ? "Allow this profile to be imported again" : "Hide this profile from import suggestions"}">${profile.excluded ? "Allow" : "Exclude"}</button>
       </div>
     </div>
   `).join("");
@@ -476,11 +481,50 @@ function renderTimeline() {
   }
 }
 
+function timelinePageSize(mode) {
+  if (mode === "week" || mode === "month") return LONG_TIMELINE_PAGE_SIZE;
+  return DAY_TIMELINE_PAGE_SIZE;
+}
+
+function timelinePageStep(mode) {
+  if (mode === "week" || mode === "month") return LONG_TIMELINE_PAGE_SIZE;
+  return DAY_TIMELINE_PAGE_STEP;
+}
+
+function pageItems(items, mode) {
+  const pageSize = timelinePageSize(mode);
+  const maxStart = Math.max(0, items.length - pageSize);
+  const start = Math.min(state.timelinePage[mode] ?? 0, maxStart);
+  state.timelinePage[mode] = start;
+  return {
+    start,
+    pageSize,
+    visible: items.slice(start, start + pageSize),
+    total: items.length
+  };
+}
+
+function timelineNav(mode, start, pageSize, total) {
+  if (total <= pageSize) return "";
+  const end = Math.min(total, start + pageSize);
+  const unit = mode === "week" ? "weeks" : mode === "month" ? "months" : "days";
+  const step = timelinePageStep(mode);
+  return `
+    <div class="timeline-pager" title="Use arrows to page through ${unit}.">
+      <button data-timeline-page="prev" title="Show previous ${Math.min(step, total)} ${unit}">‹</button>
+      <span>${start + 1}-${end} of ${total} ${unit}</span>
+      <button data-timeline-page="next" title="Show next ${Math.min(step, total)} ${unit}">›</button>
+    </div>
+  `;
+}
+
 function renderTimelineList(visits) {
-  const groups = groupVisits(visits);
+  const groups = [...groupVisits(visits).entries()];
+  const page = pageItems(groups, "list");
   els.view.innerHTML = `
+    ${timelineNav("list", page.start, page.pageSize, page.total)}
     <section class="timeline">
-      ${[...groups.entries()].map(([day, sessions]) => `
+      ${page.visible.map(([day, sessions]) => `
         <div class="day">
           <h2>${escapeHtml(day)}</h2>
           ${[...sessions.entries()].reverse().map(([session, visits]) => `
@@ -502,9 +546,11 @@ function renderTimelineList(visits) {
 
 function renderAggregateTimeline(visits, mode) {
   const { periods, maxVisits } = periodStats(visits, mode);
+  const page = pageItems(periods, mode);
   els.view.innerHTML = `
+    ${timelineNav(mode, page.start, page.pageSize, page.total)}
     <section class="aggregate-timeline ${mode}-timeline">
-      ${periods.map((period) => renderPeriodPanel(period, mode, maxVisits)).join("")}
+      ${page.visible.map((period) => renderPeriodPanel(period, mode, maxVisits)).join("")}
     </section>
   `;
 }
@@ -564,7 +610,7 @@ function renderPeriodPanel(period, mode, maxVisits) {
 function renderPopularityBars(domains) {
   const max = Math.max(1, ...domains.map((domain) => domain.visits));
   return domains.map((domain) => `
-    <button class="popularity-row" data-site-filter="${escapeHtml(domain.domain)}">
+    <button class="popularity-row" data-site-filter="${escapeHtml(domain.domain)}" title="Open the Sites tab filtered to ${escapeHtml(domain.domain)}">
       <span>${faviconHtml(domain)}${escapeHtml(domain.domain)}</span>
       <b>${domain.visits}</b>
       <i style="width:${Math.max(4, (domain.visits / max) * 100)}%"></i>
@@ -634,10 +680,12 @@ function topDomains(visits) {
 }
 
 function renderTimeline2d(visits) {
-  const groups = groupVisits(visits);
+  const groups = [...groupVisits(visits).entries()];
+  const page = pageItems(groups, "2d");
   els.view.innerHTML = `
+    ${timelineNav("2d", page.start, page.pageSize, page.total)}
     <section class="timeline-2d density-${state.settings.density} ${state.settings.persistentLabels ? "labels-persist" : ""}">
-      ${[...groups.entries()].map(([day, sessions]) => render2dDay(day, [...sessions.values()].flat())).join("")}
+      ${page.visible.map(([day, sessions]) => render2dDay(day, [...sessions.values()].flat())).join("")}
     </section>
   `;
 }
@@ -919,8 +967,8 @@ function renderSources() {
           </div>
           <span>${source.visitCount} visits</span>
           <span>${source.excluded ? "Excluded" : "Active"}</span>
-          <button data-source-exclude="${source.id}">${source.excluded ? "Include" : "Exclude"}</button>
-          <button data-source-delete="${source.id}" class="danger">Delete</button>
+          <button data-source-exclude="${source.id}" title="${source.excluded ? "Include this source in timeline searches again" : "Exclude this source from timeline searches"}">${source.excluded ? "Include" : "Exclude"}</button>
+          <button data-source-delete="${source.id}" class="danger" title="Remove this imported source from the app database only">Delete</button>
         </article>
       `).join("") || "<p class='muted'>No imported sources.</p>"}
     </section>
@@ -987,25 +1035,88 @@ function agentRequestCard(request) {
 }
 
 async function renderInterface() {
-  const info = await invoke("local_interface_info");
+  const [info, defaults] = await Promise.all([
+    invoke("local_interface_info"),
+    invoke("get_llm_defaults")
+  ]);
+  state.llmDefaults = defaults;
   els.view.innerHTML = `
     <section class="interface-panel">
       <h2>LLM-Readable Local Interface</h2>
-      <p>Other local apps can request compact, query-scoped packets through Tauri commands or use exported JSON files.</p>
+      <p>Other local apps can request compact, query-scoped packets through Tauri commands or exported JSON files.</p>
       <dl>
         <dt>Database</dt><dd><code>${escapeHtml(info.dbPath)}</code></dd>
         <dt>Exports</dt><dd><code>${escapeHtml(info.exportDir)}</code></dd>
       </dl>
+      <form id="llm-defaults-form" class="llm-options">
+        <label>Default range
+          <input name="defaultRangeDays" type="number" min="1" max="3650" value="${defaults.defaultRangeDays}" />
+          <span>days</span>
+        </label>
+        <label>Max matches
+          <input name="maxMatches" type="number" min="0" max="500" value="${defaults.maxMatches}" />
+        </label>
+        <label>Saved context
+          <input name="savedContextLimit" type="number" min="0" max="100" value="${defaults.savedContextLimit}" />
+        </label>
+        <label>Top domains
+          <input name="topDomainsLimit" type="number" min="3" max="50" value="${defaults.topDomainsLimit}" />
+        </label>
+        <label>Peak sensitivity
+          <input name="peakSensitivity" type="range" min="30" max="90" step="2" value="${defaults.peakSensitivity}" />
+          <span id="llm-peak-value">${defaults.peakSensitivity}%</span>
+        </label>
+        <label>Detail level
+          <select name="detailLevel">
+            ${["summary", "domains", "titles", "urls", "full"].map((level) => (
+              `<option value="${level}" ${defaults.detailLevel === level ? "selected" : ""}>${level}</option>`
+            )).join("")}
+          </select>
+        </label>
+        <label class="check"><input name="includeMatchesByDefault" type="checkbox" ${defaults.includeMatchesByDefault ? "checked" : ""} /> include matches by default</label>
+        <label class="check"><input name="includeSavedContext" type="checkbox" ${defaults.includeSavedContext ? "checked" : ""} /> include saved context</label>
+        <label class="check"><input name="includeActivityPatterns" type="checkbox" ${defaults.includeActivityPatterns ? "checked" : ""} /> include activity patterns</label>
+        <button>Save Defaults</button>
+      </form>
       <h3>Read-only queries</h3>
       <ul>${info.readOnlyQueries.map((item) => `<li><code>${escapeHtml(item)}</code></li>`).join("")}</ul>
-      <div class="packet-row">
+      <div class="packet-controls">
         <input id="packet-query" placeholder="Context packet query" value="${escapeHtml(state.filters.query)}" />
+        <input id="packet-date-from" type="date" value="${escapeHtml(state.filters.dateFrom || "")}" />
+        <input id="packet-date-to" type="date" value="${escapeHtml(state.filters.dateTo || "")}" />
+        <select id="packet-tool">
+          <option value="packet">Context packet</option>
+          <option value="summary">Summary</option>
+          <option value="activity">Activity patterns</option>
+          <option value="slice">History slice</option>
+        </select>
         <button id="preview-packet">Preview Packet</button>
         <button id="export-packet">Export JSON</button>
       </div>
       <pre id="packet-preview"></pre>
     </section>
   `;
+}
+
+function readPacketInput() {
+  return {
+    query: document.querySelector("#packet-query")?.value || null,
+    dateFrom: document.querySelector("#packet-date-from")?.value || null,
+    dateTo: document.querySelector("#packet-date-to")?.value || null
+  };
+}
+
+async function previewLlmTool() {
+  const input = readPacketInput();
+  const tool = document.querySelector("#packet-tool")?.value || "packet";
+  const command = {
+    packet: "llm_context_packet",
+    summary: "llm_history_summary",
+    activity: "llm_activity_patterns",
+    slice: "llm_history_slice"
+  }[tool];
+  const packet = await invoke(command, { input });
+  document.querySelector("#packet-preview").textContent = JSON.stringify(packet, null, 2);
 }
 
 async function refreshSummary() {
@@ -1026,6 +1137,7 @@ async function runSearch() {
   };
   const response = await invoke("search_history", { input: state.filters });
   state.visits = response.visits;
+  state.timelinePage = { "2d": 0, list: 0, day: 0, week: 0, month: 0 };
   setStatus(`${response.total} visits shown`);
   renderShell();
 }
@@ -1068,6 +1180,26 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
 
   try {
+    if (button.dataset.timelinePage) {
+      const mode = state.timelineMode;
+      const visits = visibleVisits();
+      const total = ["day", "week", "month"].includes(mode)
+        ? periodStats(visits, mode).periods.length
+        : [...groupVisits(visits).entries()].length;
+      const pageSize = timelinePageSize(mode);
+      const step = timelinePageStep(mode);
+      if (total > pageSize) {
+        const maxStart = Math.max(0, total - pageSize);
+        const current = state.timelinePage[mode] ?? 0;
+        if (button.dataset.timelinePage === "next") {
+          state.timelinePage[mode] = current >= maxStart ? 0 : Math.min(maxStart, current + step);
+        } else {
+          state.timelinePage[mode] = current <= 0 ? maxStart : Math.max(0, current - step);
+        }
+      }
+      renderShell();
+      return;
+    }
     if (button.dataset.siteFilter) {
       state.siteView.query = button.dataset.siteFilter;
       state.tab = "sites";
@@ -1150,8 +1282,7 @@ document.addEventListener("click", async (event) => {
       renderShell();
     }
     if (button.id === "preview-packet") {
-      const packet = await invoke("context_packet", { query: document.querySelector("#packet-query").value, limit: 20 });
-      document.querySelector("#packet-preview").textContent = JSON.stringify(packet, null, 2);
+      await previewLlmTool();
     }
     if (button.id === "export-packet") {
       const path = await invoke("export_context_packet", { query: document.querySelector("#packet-query").value });
@@ -1163,6 +1294,29 @@ document.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("submit", async (event) => {
+  if (event.target.id === "llm-defaults-form") {
+    event.preventDefault();
+    const data = new FormData(event.target);
+    const input = {
+      defaultRangeDays: Number(data.get("defaultRangeDays")),
+      maxMatches: Number(data.get("maxMatches")),
+      savedContextLimit: Number(data.get("savedContextLimit")),
+      topDomainsLimit: Number(data.get("topDomainsLimit")),
+      peakSensitivity: Number(data.get("peakSensitivity")),
+      detailLevel: data.get("detailLevel"),
+      includeMatchesByDefault: data.has("includeMatchesByDefault"),
+      includeSavedContext: data.has("includeSavedContext"),
+      includeActivityPatterns: data.has("includeActivityPatterns")
+    };
+    try {
+      state.llmDefaults = await invoke("update_llm_defaults", { input });
+      setStatus("Saved LLM interface defaults.");
+      renderShell();
+    } catch (error) {
+      setStatus(String(error));
+    }
+    return;
+  }
   if (event.target.id !== "agent-form") return;
   event.preventDefault();
   const data = new FormData(event.target);
@@ -1212,6 +1366,10 @@ document.addEventListener("input", (event) => {
   if (event.target.id === "setting-peak-sensitivity") {
     state.settings.peakSensitivity = Number(event.target.value);
     renderShell();
+  }
+  if (event.target.name === "peakSensitivity") {
+    const value = document.querySelector("#llm-peak-value");
+    if (value) value.textContent = `${event.target.value}%`;
   }
 });
 
