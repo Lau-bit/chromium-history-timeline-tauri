@@ -608,6 +608,7 @@ a {
 .map-grid {
   display: grid;
   --lane-height: 48px;
+  --label-gutter: 24px;
   grid-template-columns: minmax(112px, 150px) minmax(0, 1fr);
   grid-template-rows: 24px auto;
   gap: 0 8px;
@@ -647,7 +648,9 @@ a {
   position: relative;
   grid-column: 2;
   min-width: 0;
-  min-height: calc(var(--lanes) * var(--lane-height));
+  /* The gutter is room for the last lane's label, which sits below its dot and
+     would otherwise be sliced in half by the overflow clip. */
+  min-height: calc(var(--lanes) * var(--lane-height) + var(--label-gutter));
   border-left: 1px solid #303a3b;
   border-right: 1px solid #303a3b;
   background:
@@ -724,7 +727,6 @@ a {
 
 .visit-label {
   position: absolute;
-  left: calc(var(--x) * 1%);
   top: calc(var(--lane) * var(--lane-height) + 35px + var(--jitter));
   display: none;
   max-width: 210px;
@@ -738,9 +740,22 @@ a {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transform: translateX(-10px);
   pointer-events: none;
   z-index: 3;
+}
+
+/* Both sides cap their width at the room actually left in the lane field, so a
+   long title ellipsizes instead of running under the overflow clip. */
+.visit-label.label-left {
+  left: calc(var(--x) * 1%);
+  max-width: min(210px, max(64px, calc((100 - var(--x)) * 1% - 8px)));
+  transform: translateX(-10px);
+}
+
+.visit-label.label-right {
+  right: calc((100 - var(--x)) * 1%);
+  max-width: min(210px, max(64px, calc(var(--x) * 1% - 8px)));
+  transform: translateX(10px);
 }
 
 .timeline-2d.density-compact .visit-label {
@@ -1208,15 +1223,256 @@ blockquote {
   gap: 10px;
 }
 
+.sites-coverage {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #2d3a39;
+  border-radius: 10px;
+  background: #101617;
+}
+
+.sites-coverage > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.sites-coverage h2 {
+  margin: 0;
+  font-size: 17px;
+  color: #f1c96b;
+}
+
+.sites-coverage header p {
+  margin: 3px 0 0;
+  color: #cfe1dd;
+  font-size: 13px;
+}
+
+.coverage-figures {
+  display: flex;
+  gap: 18px;
+  margin: 0;
+}
+
+.coverage-figures div {
+  display: grid;
+  gap: 1px;
+  text-align: right;
+}
+
+.coverage-figures dt {
+  color: #8f9d9b;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.coverage-figures dd {
+  margin: 0;
+  color: #ffffff;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.coverage-track {
+  position: relative;
+  height: 12px;
+  border-radius: 999px;
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.07) 0 1px, transparent 1px 10%),
+    #1b2223;
+  overflow: hidden;
+}
+
+.coverage-track i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--start);
+  width: var(--width);
+  min-width: 3px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4f9c8c, #93e0ce);
+  box-shadow: 0 0 12px rgba(147, 224, 206, 0.28);
+}
+
+.coverage-scale {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: #cfe1dd;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.window-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.window-chips button {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.window-chips button.active {
+  border-color: #93e0ce;
+  background: #234641;
+  color: #eafaf5;
+}
+
+.window-custom {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.window-custom label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #cfe1dd;
+  font-size: 12px;
+}
+
+.coverage-note {
+  margin: 0;
+  color: #9fb0ad;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .sites-controls {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 140px 140px;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  align-items: center;
   gap: 8px;
   position: sticky;
   top: -10px;
   z-index: 3;
   padding: 0 0 10px;
   background: #101214;
+}
+
+.sites-controls #site-query {
+  grid-column: 1 / -1;
+}
+
+.sites-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.sites-actions button {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+.sites-count {
+  margin: 0;
+  grid-column: 1 / -1;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sites-truncated {
+  padding: 8px 2px 0;
+  font-size: 12px;
+}
+
+.sites-legend {
+  display: grid;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid #2a3233;
+  border-left: 3px solid #4f9c8c;
+  border-radius: 8px;
+  background: #141a1b;
+}
+
+.legend-bar-row {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.legend-sample {
+  height: 8px;
+}
+
+.sites-legend p {
+  margin: 0;
+  color: #cfe1dd;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.sites-legend strong {
+  color: #ffffff;
+}
+
+.sites-legend dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin: 0;
+  padding-top: 2px;
+  border-top: 1px solid #222a2b;
+}
+
+.sites-legend dl div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 8px 3px 0;
+}
+
+.sites-legend dt {
+  color: #93e0ce;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sites-legend dd {
+  margin: 0;
+  color: #9fb0ad;
+  font-size: 12px;
+}
+
+.legend-foot {
+  margin: 0;
+  color: #8b9a97;
+  font-size: 11.5px;
+  font-style: italic;
+}
+
+/* A dotted underline marks the figures that carry a longer explanation, so the
+   tooltips are discoverable instead of hidden behind a guess. */
+.site-row > span[title],
+.site-group > summary em[title],
+.site-group > summary small[title],
+.site-id .site-dates[title],
+.coverage-figures div[title] dt,
+.coverage-scale span[title] {
+  text-decoration: underline dotted rgba(147, 224, 206, 0.32);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+.site-span[title],
+.coverage-track[title] {
+  cursor: help;
 }
 
 .site-groups {
@@ -1233,11 +1489,11 @@ blockquote {
 
 .site-group > summary {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) 104px 96px 86px;
   align-items: center;
   gap: 14px;
   min-height: 44px;
-  padding: 8px 12px;
+  padding: 10px 12px;
   cursor: pointer;
   list-style: none;
 }
@@ -1270,7 +1526,7 @@ blockquote {
 
 .site-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 100px 90px 80px;
+  grid-template-columns: minmax(0, 1fr) 104px 96px 86px;
   align-items: center;
   gap: 10px;
   padding: 9px 12px;
@@ -1281,15 +1537,201 @@ blockquote {
   border-top: 0;
 }
 
-.site-row div {
+.site-row > span,
+.site-group > summary em,
+.site-group > summary small {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.site-id {
   display: grid;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
+}
+
+/* The span bars share one scale across every row, so their left edge, width and
+   right edge are directly comparable between domains. */
+.site-span {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.06) 0 1px, transparent 1px 25%),
+    #1c2324;
+  overflow: hidden;
+}
+
+.site-span i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--start);
+  width: var(--width);
+  min-width: 3px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3f7f74, #93e0ce);
+}
+
+.site-span.empty {
+  opacity: 0.35;
+}
+
+.site-id .site-dates {
+  color: #93a3a1;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.site-list.flat {
+  border: 1px solid #2a3233;
+  border-radius: 8px;
+  background: #151a1b;
+  overflow: hidden;
 }
 
 .danger {
   border-color: #76504d;
   color: #ffb4a9;
+}
+
+.freshness {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 11px 12px;
+  margin-bottom: 4px;
+  border: 1px solid #2d3a39;
+  border-left: 3px solid #4f9c8c;
+  border-radius: 8px;
+  background: #101617;
+}
+
+.freshness div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.freshness strong {
+  color: #ffffff;
+  font-size: 14px;
+}
+
+.freshness span {
+  color: #9fb0ad;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.freshness.good { border-left-color: #4f9c8c; }
+.freshness.warn { border-left-color: #f1c96b; }
+.freshness.bad,
+.freshness.empty { border-left-color: #d98b7f; }
+.freshness.bad strong { color: #ffd0c6; }
+
+.agent-access {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid #2d3a39;
+  border-radius: 10px;
+  background: #101617;
+}
+
+.agent-access > header h2 {
+  margin: 0;
+  font-size: 17px;
+  color: #f1c96b;
+}
+
+.agent-access > header p {
+  margin: 3px 0 0;
+  color: #9fb0ad;
+  font-size: 12.5px;
+}
+
+.access-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.access-grid > div {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 10px;
+  border: 1px solid #263031;
+  border-radius: 8px;
+  background: #141a1b;
+}
+
+.access-grid > div.blocked {
+  border-color: #76504d;
+}
+
+.access-grid dt {
+  color: #93e0ce;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.access-grid dd {
+  margin: 0;
+  color: #ffffff;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.access-grid small,
+.access-domains {
+  color: #93a3a1;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.access-grid .path,
+.access-domains code,
+.access-grid code {
+  display: inline-block;
+  color: #cfe1dd;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.access-grid .path {
+  margin-top: 3px;
+}
+
+.access-grid button {
+  justify-self: start;
+  margin-top: 4px;
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.access-domains > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 8px;
+}
+
+.access-domains code {
+  padding: 2px 7px;
+  border: 1px solid #2a3233;
+  border-radius: 999px;
+  background: #151a1b;
 }
 
 .agent-layout {

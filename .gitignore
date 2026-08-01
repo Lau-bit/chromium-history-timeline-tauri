@@ -25,3 +25,8 @@ Favicons
 Thumbs.db
 .vscode/
 .idea/
+
+# Test output written by the live suites (tests/ui-tests.mjs etc.) — they run
+# against the real imported browsing database, so the result file can contain
+# real page titles/domains and must never be committed.
+tests/ui-test-results.json

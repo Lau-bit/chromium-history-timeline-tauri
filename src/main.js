@@ -19,12 +19,29 @@ const state = {
   saved: [],
   sites: [],
   agentRequests: [],
+  agentAccess: null,
   llmDefaults: null,
   status: "Ready",
   filters: { query: "", dateFrom: "", dateTo: "", savedOnly: false, browser: "all", category: "all", domainKind: "all", limit: 700 },
   settings: { showFavicons: true, persistentLabels: false, density: "comfortable", laneCount: 7, jitter: true, colorBy: "domain", peakHours: false, peakSensitivity: 62 },
   timelinePage: { "2d": 0, list: 0, day: 0, week: 0, month: 0 },
-  siteView: { query: "", sort: "visits", dir: "desc" }
+  sitesCoverage: null,
+  siteView: {
+    query: "",
+    sort: "visits",
+    dir: "desc",
+    group: "parent",
+    window: "all",
+    customFrom: "",
+    customTo: "",
+    browser: "all",
+    domainKind: "all",
+    minVisits: 0,
+    savedOnly: false,
+    limit: 150,
+    expand: false,
+    showLegend: true
+  }
 };
 
 app.innerHTML = `
@@ -782,6 +799,8 @@ function render2dVisit(visit, lanes, min, span, index, persistentLabel) {
   const label = labelForVisit(visit);
   const colorKind = state.settings.colorBy === "browser" ? visit.browser : state.settings.colorBy === "category" ? categoryForVisit(visit) : visit.domain;
   const hue = Math.abs([...String(colorKind)].reduce((total, char) => total + char.charCodeAt(0), 0) % 360);
+  // Late-in-the-day dots have no room to their right, so their label grows leftwards instead.
+  const side = left > 78 ? "right" : "left";
   return `
     <button
       class="visit-dot ${state.selectedPageId === visit.pageId ? "selected" : ""} ${visit.pinned ? "pinned" : ""}"
@@ -792,7 +811,7 @@ function render2dVisit(visit, lanes, min, span, index, persistentLabel) {
       ${faviconHtml(visit, "dot-favicon")}
     </button>
     <div
-      class="visit-label ${persistentLabel ? "label-persistent" : ""} ${state.selectedPageId === visit.pageId ? "selected" : ""}"
+      class="visit-label label-${side} ${persistentLabel ? "label-persistent" : ""} ${state.selectedPageId === visit.pageId ? "selected" : ""}"
       style="--x:${left}; --lane:${lane}; --jitter:${jitter}px"
     >${escapeHtml(label)}</div>
   `;
@@ -886,69 +905,459 @@ function renderSaved() {
   `;
 }
 
-function renderSites() {
-  const query = state.siteView.query.toLowerCase();
-  const filtered = state.sites.filter((site) => site.domain.toLowerCase().includes(query));
-  filtered.sort((a, b) => {
-    const dir = state.siteView.dir === "asc" ? 1 : -1;
-    if (state.siteView.sort === "domain") return a.domain.localeCompare(b.domain) * dir;
-    if (state.siteView.sort === "pages") return ((a.pageCount - b.pageCount) || a.domain.localeCompare(b.domain)) * dir;
-    if (state.siteView.sort === "last") return (((a.lastVisitMs ?? 0) - (b.lastVisitMs ?? 0)) || a.domain.localeCompare(b.domain)) * dir;
-    return ((a.visitCount - b.visitCount) || a.domain.localeCompare(b.domain)) * dir;
-  });
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-  const grouped = new Map();
-  for (const site of filtered) {
-    if (!grouped.has(site.parentDomain)) grouped.set(site.parentDomain, []);
-    grouped.get(site.parentDomain).push(site);
+const SITE_SORTS = [
+  ["visits", "Visits"],
+  ["pages", "Pages"],
+  ["saved", "Saved pages"],
+  ["active", "Active days"],
+  ["rate", "Visits per active day"],
+  ["span", "Span length"],
+  ["last", "Last visit"],
+  ["first", "First visit"],
+  ["domain", "Domain name"]
+];
+
+// Presets are anchored to the newest visit in the database, NOT to today. The
+// database is a snapshot that only moves when a profile is imported, so
+// "last 30 days" measured from now would silently return nothing.
+const SITE_WINDOWS = [
+  ["all", "All time", "Every visit in the database"],
+  ["7", "Last 7 days", "The 7 days ending at the newest visit in the database"],
+  ["30", "Last 30 days", "The 30 days ending at the newest visit in the database"],
+  ["90", "Last 90 days", "The 90 days ending at the newest visit in the database"],
+  ["365", "Last year", "The 365 days ending at the newest visit in the database"],
+  ["toolbar", "Toolbar dates", "Reuse the date range set in the toolbar above"],
+  ["custom", "Custom", "Pick an explicit range for this page only"]
+];
+
+const SITE_MIN_VISITS = [[0, "Any visit count"], [2, "2+ visits"], [5, "5+ visits"], [10, "10+ visits"], [50, "50+ visits"], [100, "100+ visits"]];
+
+const SITE_LIMITS = [[50, "Top 50"], [150, "Top 150"], [500, "Top 500"], [0, "All domains"]];
+
+const SITE_SORT_HINTS = {
+  visits: "Total page loads, counting repeats.",
+  pages: "Distinct URLs seen on the domain.",
+  saved: "Pages you pinned, tagged, or noted.",
+  active: "Separate calendar days the domain was visited on.",
+  rate: "Visits divided by active days — how heavily used on the days it is used at all.",
+  span: "Calendar days from first visit to last, gaps included.",
+  last: "Most recent visit.",
+  first: "Earliest visit.",
+  domain: "Alphabetical by domain name."
+};
+
+const TIP = {
+  visits: "VISITS — every page load recorded on this domain. Opening one page five times counts five times.",
+  pages: "PAGES — distinct URLs seen on this domain. Always lower than visits unless every page was opened exactly once.",
+  saved: "SAVED — pages on this domain you pinned, tagged, or wrote a note on. This is the only column you author yourself.",
+  domains: "DOMAINS — distinct domains and subdomains with at least one visit in this window.",
+  span: "DAY SPAN — calendar days from the first visit to the last, gaps included. ACTIVE DAYS — days that actually had a visit. A long span with few active days means occasional use; a span equal to the active count means daily use.",
+  bar: "The bar's left edge is the first visit and its right edge the last, drawn on the window's own scale. Every bar on the page uses that same scale, so positions and lengths compare directly between rows. Gaps inside a span are not drawn.",
+  window: "The stretch of time every number on this page is computed over. It is set by the chips below and is independent of the toolbar's search and date filters.",
+  track: "The full extent of the database, with the current window lit inside it — so you can see how much history the numbers leave out.",
+  database: "Everything imported, whatever the window: first visit to last, and the total visit count behind it."
+};
+
+function formatCount(value) {
+  return Number(value ?? 0).toLocaleString();
+}
+
+function isoDay(ms) {
+  const date = new Date(ms);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function dayPart(stamp) {
+  return String(stamp || "").split(" ")[0] || "unknown";
+}
+
+function daysBetween(fromMs, toMs) {
+  if (fromMs == null || toMs == null) return 0;
+  return Math.max(1, Math.round((toMs - fromMs) / DAY_MS) + 1);
+}
+
+/// Resolve the page's window preset into the concrete dates sent to the backend.
+function resolveSiteWindow() {
+  const view = state.siteView;
+  if (view.window === "custom") return { dateFrom: view.customFrom || null, dateTo: view.customTo || null };
+  // Read the toolbar inputs, not state.filters — the latter only catches up when
+  // a search is actually run, so typed-but-unsubmitted dates would be ignored.
+  if (view.window === "toolbar") return { dateFrom: els.dateFrom.value || null, dateTo: els.dateTo.value || null };
+  const days = Number(view.window);
+  const anchor = state.sitesCoverage?.dataLastMs;
+  if (!days || !anchor) return { dateFrom: null, dateTo: null };
+  return { dateFrom: isoDay(anchor - (days - 1) * DAY_MS), dateTo: isoDay(anchor) };
+}
+
+function siteSpanDays(site) {
+  return daysBetween(site.firstVisitMs, site.lastVisitMs);
+}
+
+function siteMetric(site, sort) {
+  if (sort === "pages") return site.pageCount;
+  if (sort === "saved") return site.savedCount;
+  if (sort === "active") return site.activeDays;
+  if (sort === "rate") return site.visitCount / Math.max(1, site.activeDays);
+  if (sort === "span") return siteSpanDays(site);
+  if (sort === "last") return site.lastVisitMs ?? 0;
+  if (sort === "first") return site.firstVisitMs ?? 0;
+  return site.visitCount;
+}
+
+function groupMetric(group, sort) {
+  if (sort === "pages") return group.pageCount;
+  if (sort === "saved") return group.savedCount;
+  if (sort === "active") return group.activeDays;
+  if (sort === "rate") return group.visitCount / Math.max(1, group.activeDays);
+  if (sort === "span") return daysBetween(group.firstVisitMs, group.lastVisitMs);
+  if (sort === "last") return group.lastVisitMs ?? 0;
+  if (sort === "first") return group.firstVisitMs ?? 0;
+  return group.visitCount;
+}
+
+function compareBy(metric) {
+  const dir = state.siteView.dir === "asc" ? 1 : -1;
+  const sort = state.siteView.sort;
+  return (a, b) => {
+    if (sort === "domain") return (a.name.localeCompare(b.name)) * dir;
+    return ((metric(a) - metric(b)) || a.name.localeCompare(b.name)) * dir;
+  };
+}
+
+function parentDomainOf(site) {
+  return site.parentDomain || site.domain;
+}
+
+function filteredSites() {
+  const view = state.siteView;
+  const query = view.query.trim().toLowerCase();
+  return state.sites.filter((site) => {
+    if (query && !site.domain.toLowerCase().includes(query) && !parentDomainOf(site).toLowerCase().includes(query)) return false;
+    if (view.browser !== "all" && !(site.browsers || []).includes(view.browser)) return false;
+    if (view.domainKind === "root" && site.domain !== parentDomainOf(site)) return false;
+    if (view.domainKind === "subdomain" && site.domain === parentDomainOf(site)) return false;
+    if (view.minVisits && site.visitCount < view.minVisits) return false;
+    if (view.savedOnly && site.savedCount < 1) return false;
+    return true;
+  });
+}
+
+function buildSiteGroups(sites) {
+  const groups = new Map();
+  for (const site of sites) {
+    const parent = parentDomainOf(site);
+    if (!groups.has(parent)) {
+      groups.set(parent, {
+        name: parent,
+        sites: [],
+        visitCount: 0,
+        pageCount: 0,
+        savedCount: 0,
+        activeDays: 0,
+        firstVisitMs: null,
+        lastVisitMs: null
+      });
+    }
+    const group = groups.get(parent);
+    group.sites.push(site);
+    group.visitCount += site.visitCount;
+    group.pageCount += site.pageCount;
+    group.savedCount += site.savedCount;
+    // Subdomains share calendar days, so summing would double-count. The busiest
+    // subdomain is the honest lower bound, which is all this is used for.
+    group.activeDays = Math.max(group.activeDays, site.activeDays);
+    if (site.firstVisitMs != null) group.firstVisitMs = Math.min(group.firstVisitMs ?? site.firstVisitMs, site.firstVisitMs);
+    if (site.lastVisitMs != null) group.lastVisitMs = Math.max(group.lastVisitMs ?? site.lastVisitMs, site.lastVisitMs);
+  }
+  return [...groups.values()];
+}
+
+/// A bar showing where a domain's activity sits inside the current window, so
+/// two rows can be compared at a glance instead of by reading timestamps.
+function spanBar(firstMs, lastMs, scale, subject) {
+  if (firstMs == null || lastMs == null || !scale.span) {
+    return `<div class="site-span empty" title="No dated visits to draw."></div>`;
+  }
+  const start = Math.max(0, Math.min(100, ((firstMs - scale.start) / scale.span) * 100));
+  const end = Math.max(0, Math.min(100, ((lastMs - scale.start) / scale.span) * 100));
+  const width = Math.max(1.2, end - start);
+  const tip = `${subject}: ${isoDay(firstMs)} → ${isoDay(lastMs)}\n\n${TIP.bar}\nScale: ${scale.label}`;
+  return `
+    <div class="site-span" title="${escapeHtml(tip)}">
+      <i style="--start:${start}%; --width:${Math.min(100 - start, width)}%"></i>
+    </div>
+  `;
+}
+
+/// The always-visible key for the row layout. Everything it explains is also on
+/// a tooltip, but a bar chart nobody can read is worse than one extra line.
+function renderSiteLegend() {
+  if (!state.siteView.showLegend) return "";
+  return `
+    <div class="sites-legend">
+      <div class="legend-bar-row">
+        <span class="site-span legend-sample"><i style="--start:22%; --width:44%"></i></span>
+        <p><strong>The bar is time.</strong> Its left edge is the domain's first visit, its right edge its last, drawn across the window shown above. Every row shares that one scale, so a short bar on the right means a recent burst and a full-width bar means the domain ran the whole window.</p>
+      </div>
+      <dl>
+        <div><dt>day span</dt><dd>first visit to last, gaps included</dd></div>
+        <div><dt>active N days</dt><dd>days that actually had a visit</dd></div>
+        <div><dt>visits</dt><dd>every page load, repeats included</dd></div>
+        <div><dt>pages</dt><dd>distinct URLs on the domain</dd></div>
+        <div><dt>saved</dt><dd>pages you pinned, tagged, or noted</dd></div>
+      </dl>
+      <p class="legend-foot">Hover any figure on this page for the longer version.</p>
+    </div>
+  `;
+}
+
+function renderSiteCoverage() {
+  const coverage = state.sitesCoverage;
+  const view = state.siteView;
+  const resolved = resolveSiteWindow();
+  const windowed = Boolean(resolved.dateFrom || resolved.dateTo);
+  const preset = SITE_WINDOWS.find(([value]) => value === view.window);
+
+  const dataFirst = coverage?.dataFirstMs;
+  const dataLast = coverage?.dataLastMs;
+  const dataSpan = dataFirst != null && dataLast != null ? Math.max(1, dataLast - dataFirst) : 0;
+  const windowFirst = coverage?.windowFirstMs;
+  const windowLast = coverage?.windowLastMs;
+
+  const trackStart = dataSpan && windowFirst != null ? ((windowFirst - dataFirst) / dataSpan) * 100 : 0;
+  const trackEnd = dataSpan && windowLast != null ? ((windowLast - dataFirst) / dataSpan) * 100 : 100;
+
+  const windowDays = daysBetween(windowFirst, windowLast);
+  const dataDays = daysBetween(dataFirst, dataLast);
+  const activeDays = coverage?.windowActiveDays ?? 0;
+
+  return `
+    <section class="sites-coverage">
+      <header>
+        <div>
+          <h2 title="${escapeHtml(`${preset ? preset[2] : "An explicit range picked on this page."}\n\n${TIP.window}`)}">${escapeHtml(preset ? preset[1] : "Custom")}</h2>
+          <p title="${escapeHtml(`The earliest and latest visit that actually fall inside this window, the calendar days between them, and how many of those days had any browsing at all.\n\nIf this range is narrower than the one you asked for, the database simply holds nothing in the rest of it.`)}">${coverage?.windowVisits
+            ? `${escapeHtml(dayPart(coverage.windowFirst))} → ${escapeHtml(dayPart(coverage.windowLast))} · ${formatCount(windowDays)} days, active on ${formatCount(activeDays)}`
+            : "No visits in this window."}</p>
+        </div>
+        <dl class="coverage-figures">
+          <div title="${escapeHtml(TIP.visits)}"><dt>Visits</dt><dd>${formatCount(coverage?.windowVisits)}</dd></div>
+          <div title="${escapeHtml(TIP.pages)}"><dt>Pages</dt><dd>${formatCount(coverage?.windowPages)}</dd></div>
+          <div title="${escapeHtml(TIP.domains)}"><dt>Domains</dt><dd>${formatCount(coverage?.windowDomains)}</dd></div>
+        </dl>
+      </header>
+
+      <div class="coverage-track" title="${escapeHtml(TIP.track)}">
+        <i style="--start:${Math.max(0, trackStart)}%; --width:${Math.max(1, trackEnd - trackStart)}%"></i>
+      </div>
+      <div class="coverage-scale">
+        <span title="Oldest visit anywhere in the database.">${escapeHtml(dayPart(coverage?.dataFirst) )}</span>
+        <span class="muted" title="${escapeHtml(TIP.database)}">database holds ${formatCount(dataDays)} days · ${formatCount(coverage?.dataVisits)} visits</span>
+        <span title="Newest visit anywhere in the database. The relative presets count back from this day, not from today.">${escapeHtml(dayPart(coverage?.dataLast))}</span>
+      </div>
+
+      <div class="window-chips" role="group" aria-label="Time window">
+        ${SITE_WINDOWS.map(([value, label, hint]) => `
+          <button data-site-window="${value}" class="${view.window === value ? "active" : ""}" title="${escapeHtml(hint)}">${escapeHtml(label)}</button>
+        `).join("")}
+      </div>
+
+      ${view.window === "custom" ? `
+        <div class="window-custom">
+          <label title="Earliest day to include, counted in local time. Leave empty to start at the oldest visit.">From <input id="site-date-from" type="date" value="${escapeHtml(view.customFrom)}" /></label>
+          <label title="Latest day to include, counted in local time. Leave empty to run to the newest visit.">To <input id="site-date-to" type="date" value="${escapeHtml(view.customTo)}" /></label>
+        </div>
+      ` : ""}
+
+      <p class="coverage-note">
+        ${windowed
+          ? `Counts below are recomputed for ${escapeHtml(resolved.dateFrom || "the beginning")} → ${escapeHtml(resolved.dateTo || "the end")}.`
+          : "Counts below cover every imported visit."}
+        ${view.window === "toolbar" && !windowed ? "The toolbar has no date range set, so this is all time." : ""}
+        ${view.window !== "toolbar" ? "This window is separate from the toolbar search and date filters, which only drive the Timeline tab." : "Re-pick this chip after changing the toolbar dates."}
+      </p>
+    </section>
+  `;
+}
+
+function renderSiteControls(shown, total) {
+  const view = state.siteView;
+  const browsers = [...new Set(state.sites.flatMap((site) => site.browsers || []))].sort();
+  return `
+    <div class="sites-controls">
+      <input id="site-query" placeholder="Filter domains and subdomains" value="${escapeHtml(view.query)}"
+        title="Substring match on the domain and on its root domain, so &quot;google&quot; keeps mail.google.com. Typing here also opens every group." />
+      <select id="site-browser" title="Keep only domains that were visited in this browser. A domain visited in both appears under either.">
+        <option value="all">All browsers</option>
+        ${browsers.map((browser) => `<option value="${escapeHtml(browser)}" ${view.browser === browser ? "selected" : ""}>${escapeHtml(browser)}</option>`).join("")}
+      </select>
+      <select id="site-kind" title="Root domains are the registrable name (google.com); subdomains are everything below it (mail.google.com).">
+        <option value="all" ${view.domainKind === "all" ? "selected" : ""}>All domains</option>
+        <option value="root" ${view.domainKind === "root" ? "selected" : ""}>Root domains</option>
+        <option value="subdomain" ${view.domainKind === "subdomain" ? "selected" : ""}>Subdomains</option>
+      </select>
+      <select id="site-min-visits" title="Drop domains with fewer visits than this in the current window — the quickest way to clear out one-off links.">
+        ${SITE_MIN_VISITS.map(([value, label]) => `<option value="${value}" ${view.minVisits === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+      </select>
+      <label class="check" title="${escapeHtml(`Keep only domains with at least one saved page.\n\n${TIP.saved}`)}"><input id="site-saved-only" type="checkbox" ${view.savedOnly ? "checked" : ""} /> saved</label>
+
+      <select id="site-sort" title="${escapeHtml(`Order domains by this measure.\n\n${SITE_SORT_HINTS[view.sort] || ""}`)}">
+        ${SITE_SORTS.map(([value, label]) => `<option value="${value}" ${view.sort === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+      </select>
+      <select id="site-dir" title="Descending puts the biggest first; ascending puts the smallest first. Ties break alphabetically.">
+        <option value="desc" ${view.dir === "desc" ? "selected" : ""}>Descending</option>
+        <option value="asc" ${view.dir === "asc" ? "selected" : ""}>Ascending</option>
+      </select>
+      <select id="site-group" title="By root domain rolls subdomains up under one collapsible header and adds their counts together. Flat list gives every domain its own row, subdomains included.">
+        <option value="parent" ${view.group === "parent" ? "selected" : ""}>By root domain</option>
+        <option value="flat" ${view.group === "flat" ? "selected" : ""}>Flat list</option>
+      </select>
+      <select id="site-limit" title="How many rows to draw. Filtering and sorting still run over every matching domain — this only caps what is rendered, and anything held back is reported below the list.">
+        ${SITE_LIMITS.map(([value, label]) => `<option value="${value}" ${view.limit === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+      </select>
+      <div class="sites-actions">
+        ${view.group === "parent" ? `<button id="site-expand" title="Open or close every group at once, revealing the subdomains inside.">${view.expand ? "Collapse all" : "Expand all"}</button>` : ""}
+        <button id="site-legend" title="Show or hide the key explaining the bars and columns.">${view.showLegend ? "Hide key" : "Show key"}</button>
+        <button id="site-reset" title="Clear every filter and sort on this page and go back to all time.">Reset</button>
+      </div>
+      <p class="sites-count muted" title="How many domains pass the filters above, out of every domain with a visit in the current window.">${formatCount(shown)} of ${formatCount(total)} domains match these filters</p>
+    </div>
+  `;
+}
+
+function siteRow(site, scale) {
+  const spanDays = siteSpanDays(site);
+  const dates = site.firstVisitMs
+    ? `${dayPart(site.firstVisit)} → ${dayPart(site.lastVisit)}`
+    : "no dated visits";
+  const browsers = (site.browsers || []).join(", ");
+  const isRoot = site.domain === parentDomainOf(site);
+  const nameTip = `${site.domain}\n${isRoot ? "Root domain." : `Subdomain of ${parentDomainOf(site)}.`}`
+    + `\nFirst visit ${site.firstVisit || "unknown"}, last visit ${site.lastVisit || "unknown"}.`
+    + `${browsers ? `\nSeen in: ${browsers}.` : ""}`;
+  const datesTip = `${site.domain} was visited on ${formatCount(site.activeDays)} of the ${formatCount(spanDays)} days between its first and last visit.\n\n${TIP.span}`;
+  return `
+    <article class="site-row">
+      <div class="site-id">
+        <strong title="${escapeHtml(nameTip)}">${faviconHtml(site)}${escapeHtml(site.domain)}</strong>
+        ${spanBar(site.firstVisitMs, site.lastVisitMs, scale, site.domain)}
+        <span class="site-dates" title="${escapeHtml(datesTip)}">${escapeHtml(dates)} · ${formatCount(spanDays)} day span · active ${formatCount(site.activeDays)} ${site.activeDays === 1 ? "day" : "days"}${browsers ? ` · ${escapeHtml(browsers)}` : ""}</span>
+      </div>
+      <span title="${escapeHtml(TIP.visits)}">${formatCount(site.visitCount)} visits</span>
+      <span title="${escapeHtml(TIP.pages)}">${formatCount(site.pageCount)} pages</span>
+      <span title="${escapeHtml(TIP.saved)}">${formatCount(site.savedCount)} saved</span>
+    </article>
+  `;
+}
+
+function renderSites() {
+  const view = state.siteView;
+  const all = state.sites;
+  const matching = filteredSites();
+  const coverage = state.sitesCoverage;
+
+  // Rows are drawn against the window the numbers actually describe, so a bar's
+  // length means the same thing on every row.
+  const scaleStart = coverage?.windowFirstMs ?? coverage?.dataFirstMs ?? 0;
+  const scaleEnd = coverage?.windowLastMs ?? coverage?.dataLastMs ?? 0;
+  const scale = {
+    start: scaleStart,
+    span: Math.max(1, scaleEnd - scaleStart),
+    label: scaleStart && scaleEnd ? `${isoDay(scaleStart)} → ${isoDay(scaleEnd)}` : "unknown"
+  };
+
+  let body = "";
+  let hidden = 0;
+  if (view.group === "flat") {
+    const rows = matching
+      .map((site) => ({ ...site, name: site.domain }))
+      .sort(compareBy((site) => siteMetric(site, view.sort)));
+    const visible = view.limit ? rows.slice(0, view.limit) : rows;
+    hidden = rows.length - visible.length;
+    body = `<div class="site-list flat">${visible.map((site) => siteRow(site, scale)).join("")}</div>`;
+  } else {
+    const groups = buildSiteGroups(matching).sort(compareBy((group) => groupMetric(group, view.sort)));
+    const visible = view.limit ? groups.slice(0, view.limit) : groups;
+    hidden = groups.length - visible.length;
+    const open = view.expand || Boolean(view.query.trim());
+    body = visible.map((group) => {
+      const sites = [...group.sites]
+        .map((site) => ({ ...site, name: site.domain }))
+        .sort(compareBy((site) => siteMetric(site, view.sort)));
+      const root = sites.find((site) => site.domain === group.name) || sites[0];
+      const dates = group.firstVisitMs != null
+        ? `${isoDay(group.firstVisitMs)} → ${isoDay(group.lastVisitMs)}`
+        : "no dated visits";
+      const groupTip = `${group.name} and its ${sites.length === 1 ? "single domain" : `${sites.length} domains`}.\n`
+        + `Click to ${open ? "collapse" : "expand"} and see each one separately.`;
+      const groupDatesTip = `Earliest first visit and latest last visit across every domain in this group, and the calendar days between them.\n\n`
+        + `Active days are shown per domain rather than here: subdomains share calendar days, so adding them up would count the same day more than once.`;
+      return `
+        <details class="site-group" ${open ? "open" : ""}>
+          <summary>
+            <div class="site-id">
+              <strong title="${escapeHtml(groupTip)}">${faviconHtml(root)}${escapeHtml(group.name)}</strong>
+              ${spanBar(group.firstVisitMs, group.lastVisitMs, scale, `${group.name} (whole group)`)}
+              <span class="site-dates" title="${escapeHtml(groupDatesTip)}">${escapeHtml(dates)} · ${formatCount(daysBetween(group.firstVisitMs, group.lastVisitMs))} day span · ${sites.length} ${sites.length === 1 ? "domain" : "domains"}</span>
+            </div>
+            <em title="${escapeHtml(`${TIP.visits}\n\nSummed over every domain in this group.`)}">${formatCount(group.visitCount)} visits</em>
+            <em title="${escapeHtml(`${TIP.pages}\n\nSummed over every domain in this group.`)}">${formatCount(group.pageCount)} pages</em>
+            <small title="${escapeHtml(`${TIP.saved}\n\nSummed over every domain in this group.`)}">${formatCount(group.savedCount)} saved</small>
+          </summary>
+          <div class="site-list">${sites.map((site) => siteRow(site, scale)).join("")}</div>
+        </details>
+      `;
+    }).join("");
   }
 
   els.view.innerHTML = `
     <section class="sites-view">
-      <div class="sites-controls">
-        <input id="site-query" placeholder="Filter domains and subdomains" value="${escapeHtml(state.siteView.query)}" />
-        <select id="site-sort">
-          <option value="visits" ${state.siteView.sort === "visits" ? "selected" : ""}>Visits</option>
-          <option value="pages" ${state.siteView.sort === "pages" ? "selected" : ""}>Pages</option>
-          <option value="last" ${state.siteView.sort === "last" ? "selected" : ""}>Last visit</option>
-          <option value="domain" ${state.siteView.sort === "domain" ? "selected" : ""}>Domain</option>
-        </select>
-        <select id="site-dir">
-          <option value="desc" ${state.siteView.dir === "desc" ? "selected" : ""}>Descending</option>
-          <option value="asc" ${state.siteView.dir === "asc" ? "selected" : ""}>Ascending</option>
-        </select>
-      </div>
+      ${renderSiteCoverage()}
+      ${renderSiteControls(matching.length, all.length)}
+      ${renderSiteLegend()}
       <div class="site-groups">
-        ${[...grouped.entries()].map(([parent, sites]) => {
-          const visits = sites.reduce((total, site) => total + site.visitCount, 0);
-          const pages = sites.reduce((total, site) => total + site.pageCount, 0);
-          const root = sites.find((site) => site.domain === parent) || sites[0];
-          return `
-            <details class="site-group" ${query ? "open" : ""}>
-              <summary>
-                <strong>${faviconHtml(root)}${escapeHtml(parent)}</strong>
-                <em>${visits} visits</em>
-                <em>${pages} pages</em>
-                <small>${sites.length} ${sites.length === 1 ? "domain" : "domains"}</small>
-              </summary>
-              <div class="site-list">
-                ${sites.map((site) => `
-                  <article class="site-row">
-                    <div>
-                      <strong>${faviconHtml(site)}${escapeHtml(site.domain)}</strong>
-                      <span>${site.firstVisit || "unknown"} - ${site.lastVisit || "unknown"}</span>
-                    </div>
-                    <span>${site.visitCount} visits</span>
-                    <span>${site.pageCount} pages</span>
-                    <span>${site.savedCount} saved</span>
-                  </article>
-                `).join("")}
-              </div>
-            </details>
-          `;
-        }).join("") || "<p class='muted'>No domains found.</p>"}
+        ${body || "<p class='muted'>No domains match these filters.</p>"}
+        ${hidden ? `<p class="muted sites-truncated">${formatCount(hidden)} more ${view.group === "flat" ? "domains" : "groups"} hidden by the draw limit — raise it to see them.</p>` : ""}
       </div>
     </section>
+  `;
+}
+
+/// The staleness of the snapshot, stated plainly.
+///
+/// Every external reader of this database has to attach a "SNAPSHOT, NOT A FEED"
+/// caveat to any number it quotes, because nothing refreshes it in the
+/// background. That caveat is only expensive when the snapshot is actually old,
+/// and the user is the only one who can fix it — so say so here, where the fix
+/// is one button away.
+function renderFreshness() {
+  const stale = state.summary?.staleDays;
+  const last = state.summary?.lastImportAt;
+  const importable = state.summary?.importableSources ?? 0;
+  if (last == null) {
+    return `
+      <div class="freshness empty">
+        <div>
+          <strong>Nothing imported yet</strong>
+          <span>Detect a profile below and import it once. Until then this database is empty and any agent reading it sees nothing.</span>
+        </div>
+      </div>
+    `;
+  }
+  const level = stale == null ? "" : stale >= 7 ? "bad" : stale >= 2 ? "warn" : "good";
+  const age = stale === 0 ? "today" : stale === 1 ? "yesterday" : `${formatCount(stale)} days ago`;
+  return `
+    <div class="freshness ${level}">
+      <div>
+        <strong>Snapshot last imported ${escapeHtml(age)}</strong>
+        <span>${escapeHtml(dayPart(last.replace("T", " ")))} · ${formatCount(importable)} active ${importable === 1 ? "source" : "sources"}. Nothing refreshes this in the background — anything newer than the last import is simply absent, which is not the same as no browsing.</span>
+      </div>
+      <button id="refresh-sources" ${importable ? "" : "disabled"} title="Re-import every active source in one pass. Each import is incremental: only visits the database does not already have are added.">Refresh all sources</button>
+    </div>
   `;
 }
 
@@ -959,6 +1368,7 @@ function renderSources() {
         <h2>Imported Sources</h2>
         <p>Delete or exclude sources without touching browser files.</p>
       </header>
+      ${renderFreshness()}
       ${state.sources.map((source) => `
         <article class="source-row">
           <div>
@@ -977,6 +1387,7 @@ function renderSources() {
 
 function renderAgent() {
   els.view.innerHTML = `
+    ${renderAgentAccess()}
     <section class="agent-layout">
       <form id="agent-form" class="panel form-panel">
         <h2>Reusable Agent Request</h2>
@@ -1004,6 +1415,73 @@ function renderAgent() {
       <div class="request-list">
         ${state.agentRequests.map(agentRequestCard).join("") || "<p class='muted'>No agent requests yet.</p>"}
       </div>
+    </section>
+  `;
+}
+
+function bytes(value) {
+  const size = Number(value ?? 0);
+  if (!size) return "0 B";
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(0)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/// What a local agent reading this database can and cannot see.
+///
+/// The read contract, the switches and the redaction list all live outside this
+/// app, in files the user would otherwise have to go and open by hand. This is
+/// the app that holds the data, so it is the right place to answer the question.
+function renderAgentAccess() {
+  const info = state.agentAccess;
+  if (!info) return "";
+  const blocked = info.optout ? "opted out" : info.paused ? "paused" : null;
+  return `
+    <section class="agent-access">
+      <header>
+        <h2>Agent read access</h2>
+        <p>How an out-of-process reader sees this database. These files live outside the app; nothing here is editable from this window.</p>
+      </header>
+
+      <div class="access-grid">
+        <div>
+          <dt>Read contract</dt>
+          <dd><code>${info.views.map(escapeHtml).join("</code> <code>")}</code></dd>
+          <small>SQL views with a frozen column shape (contract v${info.readContractVersion}, schema v${info.schemaVersion}). Readers should target these, not the raw tables — the tables underneath are free to change. <code>agent_visits</code> already filters excluded sources out.</small>
+        </div>
+        <div>
+          <dt>Status manifest</dt>
+          <dd class="path">${escapeHtml(info.manifestPath)}</dd>
+          <small>${info.manifestWrittenAt
+            ? `Rewritten ${escapeHtml(info.manifestWrittenAt.slice(0, 19).replace("T", " "))} UTC, on every import and every app start.`
+            : "Not written yet."} Carries coverage, staleness and curated counts, so a reader can answer "what does this hold" without copying the ${bytes(info.dbBytes)} database.</small>
+        </div>
+        <div>
+          <dt>On disk</dt>
+          <dd>${bytes(info.dbBytes)} database · ${bytes(info.walBytes)} write-ahead log</dd>
+          <small>A reader has to copy both, because the log carries commits the database file does not have yet. The log is folded back in and truncated after every import.</small>
+          <button id="compact-agents" title="Fold the write-ahead log back into the database and rewrite the manifest now.">Compact now</button>
+        </div>
+        <div class="${blocked ? "blocked" : ""}">
+          <dt>Redaction</dt>
+          <dd>${info.excludeFileExists
+            ? `${formatCount(info.excludedDomains.length)} excluded ${info.excludedDomains.length === 1 ? "domain" : "domains"}`
+            : "No exclusion file"}${blocked ? ` · reading ${escapeHtml(blocked)}` : ""}</dd>
+          <small>
+            ${info.excludeFileExists
+              ? `Matches ${formatCount(info.matchedDomains)} ${info.matchedDomains === 1 ? "domain" : "domains"} and ${formatCount(info.matchedVisits)} ${info.matchedVisits === 1 ? "visit" : "visits"} in this database, which a reader drops before it aggregates anything. Readers also apply their own built-in sensitive-domain list, so the real figure is higher than this.`
+              : "Create the file to have a reader skip domains before aggregation."}
+            <span class="path">${escapeHtml(info.excludeFile)}</span>
+            ${blocked ? `Reading is currently switched off entirely (<code>~/.${info.optout ? "browse-optout" : "activity-pause"}</code>).` : ""}
+          </small>
+        </div>
+      </div>
+
+      ${info.excludedDomains.length ? `
+        <details class="access-domains">
+          <summary>Excluded domains (${formatCount(info.excludedDomains.length)})</summary>
+          <div>${info.excludedDomains.map((domain) => `<code>${escapeHtml(domain)}</code>`).join("")}</div>
+        </details>
+      ` : ""}
     </section>
   `;
 }
@@ -1146,6 +1624,23 @@ async function loadSaved() {
   state.saved = await invoke("get_saved_context");
 }
 
+async function loadAgentTab() {
+  const [requests, access] = await Promise.all([
+    invoke("list_agent_requests"),
+    // Not fatal: the access panel is informational, and the request workflow
+    // below it must still work if a switch file cannot be read.
+    invoke("agent_access_info").catch(() => null)
+  ]);
+  state.agentRequests = requests;
+  state.agentAccess = access;
+}
+
+async function loadSites() {
+  const response = await invoke("list_sites", { input: resolveSiteWindow() });
+  state.sites = response.sites;
+  state.sitesCoverage = response.coverage;
+}
+
 async function selectPage(pageId) {
   state.selectedPageId = Number(pageId);
   state.detail = await invoke("get_page_detail", { pageId: state.selectedPageId });
@@ -1158,15 +1653,17 @@ async function importProfile(profile) {
     profilePath: profile.path,
     browser: profile.browser
   });
-  setStatus(`Imported ${report.insertedVisits} new visits, skipped ${report.skippedDuplicates} duplicates.`);
+  // After refreshAll, not before: it ends in runSearch, which sets its own
+  // status and would otherwise wipe this one within the same tick.
   await refreshAll();
+  setStatus(`Imported ${formatCount(report.insertedVisits)} new visits, skipped ${formatCount(report.skippedDuplicates)} duplicates.`);
 }
 
 async function refreshAll() {
   await refreshSummary();
   await loadSaved();
-  if (state.tab === "sites") state.sites = await invoke("list_sites");
-  if (state.tab === "agent") state.agentRequests = await invoke("list_agent_requests");
+  if (state.tab === "sites") await loadSites();
+  if (state.tab === "agent") await loadAgentTab();
   await runSearch();
 }
 
@@ -1203,20 +1700,76 @@ document.addEventListener("click", async (event) => {
     if (button.dataset.siteFilter) {
       state.siteView.query = button.dataset.siteFilter;
       state.tab = "sites";
-      state.sites = await invoke("list_sites");
+      await loadSites();
       renderShell();
+      return;
+    }
+    if (button.dataset.siteWindow) {
+      state.siteView.window = button.dataset.siteWindow;
+      if (state.siteView.window === "custom" && !state.siteView.customFrom && !state.siteView.customTo) {
+        const anchor = state.sitesCoverage?.dataLastMs;
+        if (anchor) {
+          state.siteView.customFrom = isoDay(anchor - 29 * DAY_MS);
+          state.siteView.customTo = isoDay(anchor);
+        }
+      }
+      await loadSites();
+      renderSites();
+      return;
+    }
+    if (button.id === "site-expand") {
+      state.siteView.expand = !state.siteView.expand;
+      renderSites();
+      return;
+    }
+    if (button.id === "site-legend") {
+      state.siteView.showLegend = !state.siteView.showLegend;
+      renderSites();
+      return;
+    }
+    if (button.id === "site-reset") {
+      Object.assign(state.siteView, {
+        query: "", sort: "visits", dir: "desc", group: "parent", window: "all",
+        customFrom: "", customTo: "", browser: "all", domainKind: "all",
+        minVisits: 0, savedOnly: false, limit: 150, expand: false, showLegend: true
+      });
+      await loadSites();
+      renderSites();
       return;
     }
     if (button.dataset.tab) {
       state.tab = button.dataset.tab;
       if (state.tab === "saved") await loadSaved();
-      if (state.tab === "sites") state.sites = await invoke("list_sites");
-      if (state.tab === "agent") state.agentRequests = await invoke("list_agent_requests");
+      if (state.tab === "sites") await loadSites();
+      if (state.tab === "agent") await loadAgentTab();
       renderShell();
       return;
     }
     if (button.dataset.timelineMode) {
       state.timelineMode = button.dataset.timelineMode;
+      renderShell();
+      return;
+    }
+    if (button.id === "refresh-sources") {
+      button.disabled = true;
+      button.textContent = "Refreshing...";
+      setStatus("Reading each active profile for visits newer than the last import...");
+      const report = await invoke("refresh_all_sources");
+      const failed = report.failures.length
+        ? ` ${report.failures.length} failed: ${report.failures.join("; ")}`
+        : "";
+      // refreshAll re-runs the search, which sets its own status — so report
+      // the outcome after it, or the user never sees this line.
+      await refreshAll();
+      setStatus(`Refreshed ${report.sourcesRefreshed} source(s), ${formatCount(report.insertedVisits)} new visits.${failed}`);
+      return;
+    }
+    if (button.id === "compact-agents") {
+      button.disabled = true;
+      const result = await invoke("compact_for_agents");
+      const saved = Math.max(0, result.walBytesBefore - result.walBytesAfter);
+      setStatus(`${result.checkpoint || "Compacted"} · write-ahead log ${bytes(result.walBytesBefore)} to ${bytes(result.walBytesAfter)} (${bytes(saved)} less for every reader to copy).`);
+      await loadAgentTab();
       renderShell();
       return;
     }
@@ -1358,10 +1911,31 @@ els.search.addEventListener("keydown", (event) => {
   if (event.key === "Enter") runSearch();
 });
 
+/// The Sites page redraws itself wholesale, which would otherwise drop the
+/// caret out of the control being typed in.
+function renderSitesKeepingFocus() {
+  const active = document.activeElement;
+  const id = active?.id;
+  const start = active?.selectionStart;
+  const end = active?.selectionEnd;
+  renderSites();
+  if (!id) return;
+  const restored = document.querySelector(`#${CSS.escape(id)}`);
+  if (!restored) return;
+  restored.focus();
+  if (start != null && typeof restored.setSelectionRange === "function") {
+    try {
+      restored.setSelectionRange(start, end);
+    } catch {
+      /* date and number inputs reject selection ranges */
+    }
+  }
+}
+
 document.addEventListener("input", (event) => {
   if (event.target.id === "site-query") {
     state.siteView.query = event.target.value;
-    renderSites();
+    renderSitesKeepingFocus();
   }
   if (event.target.id === "setting-peak-sensitivity") {
     state.settings.peakSensitivity = Number(event.target.value);
@@ -1427,13 +2001,44 @@ document.addEventListener("change", async (event) => {
     state.siteView.dir = target.value;
     renderSites();
   }
+  if (target.id === "site-browser") {
+    state.siteView.browser = target.value;
+    renderSites();
+  }
+  if (target.id === "site-kind") {
+    state.siteView.domainKind = target.value;
+    renderSites();
+  }
+  if (target.id === "site-min-visits") {
+    state.siteView.minVisits = Number(target.value);
+    renderSites();
+  }
+  if (target.id === "site-saved-only") {
+    state.siteView.savedOnly = target.checked;
+    renderSites();
+  }
+  if (target.id === "site-group") {
+    state.siteView.group = target.value;
+    renderSites();
+  }
+  if (target.id === "site-limit") {
+    state.siteView.limit = Number(target.value);
+    renderSites();
+  }
+  if (target.id === "site-date-from" || target.id === "site-date-to") {
+    if (target.id === "site-date-from") state.siteView.customFrom = target.value;
+    else state.siteView.customTo = target.value;
+    state.siteView.window = "custom";
+    await loadSites();
+    renderSitesKeepingFocus();
+  }
 });
 
 (async function boot() {
   try {
     await refreshSummary();
     state.profiles = await invoke("detect_profiles");
-    state.sites = await invoke("list_sites");
+    await loadSites();
     await loadSaved();
     await runSearch();
   } catch (error) {

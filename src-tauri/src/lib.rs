@@ -49,6 +49,42 @@ struct ImportReport {
     total_seen: usize,
     inserted_visits: usize,
     skipped_duplicates: usize,
+    checkpoint: Option<String>,
+    manifest_path: Option<String>,
+    /// True when only visits at or after the source's watermark were read.
+    incremental: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshReport {
+    sources_refreshed: usize,
+    inserted_visits: usize,
+    failures: Vec<String>,
+    reports: Vec<ImportReport>,
+    manifest_path: Option<String>,
+}
+
+/// What an out-of-process agent can and cannot see, read from the same switch
+/// files the Hermes browsing layer uses.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentAccessInfo {
+    manifest_path: String,
+    manifest_written_at: Option<String>,
+    db_path: String,
+    db_bytes: u64,
+    wal_bytes: u64,
+    schema_version: i64,
+    read_contract_version: i64,
+    views: Vec<String>,
+    exclude_file: String,
+    exclude_file_exists: bool,
+    excluded_domains: Vec<String>,
+    matched_domains: i64,
+    matched_visits: i64,
+    optout: bool,
+    paused: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,7 +164,47 @@ struct SiteItem {
     last_visit: Option<String>,
     saved_count: i64,
     source_count: i64,
+    /// Distinct local calendar days this domain was visited on, inside the window.
+    active_days: i64,
+    browsers: Vec<String>,
     favicon: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SitesInput {
+    date_from: Option<String>,
+    date_to: Option<String>,
+}
+
+/// Everything the Sites tab needs to state, in words, which slice of time its
+/// numbers describe: the full extent of the database and the extent actually
+/// covered by the requested window.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SitesCoverage {
+    date_from: Option<String>,
+    date_to: Option<String>,
+    data_first_ms: Option<i64>,
+    data_last_ms: Option<i64>,
+    data_first: Option<String>,
+    data_last: Option<String>,
+    data_visits: i64,
+    window_first_ms: Option<i64>,
+    window_last_ms: Option<i64>,
+    window_first: Option<String>,
+    window_last: Option<String>,
+    window_visits: i64,
+    window_pages: i64,
+    window_domains: i64,
+    window_active_days: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SitesResponse {
+    sites: Vec<SiteItem>,
+    coverage: SitesCoverage,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,9 +231,15 @@ struct PageMetaInput {
 struct AppSummary {
     db_path: String,
     sources: Vec<SourceInfo>,
+    importable_sources: usize,
     total_visits: i64,
     total_pages: i64,
     saved_count: i64,
+    last_import_at: Option<String>,
+    /// Days since the newest import. External readers must caveat every number
+    /// out of this database by it, so the app shows it rather than hiding it.
+    stale_days: Option<i64>,
+    manifest_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -334,6 +416,11 @@ fn init_db(conn: &Connection) -> Result<(), String> {
             value TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_pages_search ON pages(title, url, domain);
         CREATE INDEX IF NOT EXISTS idx_pages_domain ON pages(domain);
         CREATE INDEX IF NOT EXISTS idx_visits_time ON visits(visit_time_ms DESC);
@@ -341,11 +428,248 @@ fn init_db(conn: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(|error| format!("Failed to initialize database: {error}"))?;
+    init_agent_contract(conn)?;
     Ok(())
+}
+
+/// The version of the `agent_*` view shape below. Bump it only when a view's
+/// COLUMNS change; adding a view is backward compatible and does not.
+const READ_CONTRACT_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 1;
+
+/// A frozen read surface for out-of-process readers.
+///
+/// `hermes-tools/timeline.mjs` opens this database directly and joins the raw
+/// `visits` / `pages` / `sources` tables. It lives in another tree with no
+/// compile-time link to this one, so a column rename here breaks it silently and
+/// nothing in this repo would fail to build. These views are the seam: readers
+/// target them, this file is free to refactor the tables underneath, and only a
+/// deliberate change to a view's columns is a breaking change.
+///
+/// Dropped and recreated on every start on purpose — `CREATE VIEW IF NOT EXISTS`
+/// would leave an old definition in place after an upgrade, which is exactly the
+/// silent drift this is meant to prevent.
+fn init_agent_contract(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        DROP VIEW IF EXISTS agent_sources;
+        DROP VIEW IF EXISTS agent_pages;
+        DROP VIEW IF EXISTS agent_visits;
+
+        CREATE VIEW agent_sources AS
+        SELECT s.id            AS source_id,
+               s.browser       AS browser,
+               s.profile_name  AS profile_name,
+               s.excluded      AS excluded,
+               s.last_import_at AS last_import_at
+        FROM sources s;
+
+        CREATE VIEW agent_pages AS
+        SELECT p.id             AS page_id,
+               p.url            AS url,
+               p.title          AS title,
+               p.domain         AS domain,
+               p.first_visit_ms AS first_visit_ms,
+               p.last_visit_ms  AS last_visit_ms,
+               p.visit_count    AS visit_count,
+               p.pinned         AS pinned,
+               p.tags_json      AS tags_json,
+               p.note           AS note
+        FROM pages p;
+
+        -- Excluded sources are filtered out here, so a reader cannot forget to.
+        CREATE VIEW agent_visits AS
+        SELECT v.id              AS visit_id,
+               v.visit_time_ms   AS visit_time_ms,
+               v.transition_code AS transition_code,
+               v.page_id         AS page_id,
+               v.source_id       AS source_id,
+               p.url             AS url,
+               p.domain          AS domain,
+               s.browser         AS browser
+        FROM visits v
+        JOIN pages p ON p.id = v.page_id
+        JOIN sources s ON s.id = v.source_id
+        WHERE s.excluded = 0;
+        "#,
+    )
+    .map_err(|error| format!("Failed to create agent read views: {error}"))?;
+
+    for (key, value) in [
+        ("schema_version", SCHEMA_VERSION.to_string()),
+        ("read_contract_version", READ_CONTRACT_VERSION.to_string()),
+        ("app_version", env!("CARGO_PKG_VERSION").to_string()),
+    ] {
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|error| format!("Failed to record {key}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Fold the write-ahead log back into the database and truncate it to zero.
+///
+/// Measured 2026-08-01: a 75 MB database sitting beside a 67 MB `-wal`, because
+/// this app holds one connection open for its whole lifetime and a passive
+/// autocheckpoint leaves the WAL file at its high-water mark for reuse. Every
+/// out-of-process reader has to copy BOTH files (the WAL carries commits the main
+/// file does not yet have), so the untruncated log doubles the cost of every
+/// single read and creates the trap where copying the database alone silently
+/// returns a months-old version of every table.
+///
+/// Best-effort: a checkpoint cannot complete while another connection is reading,
+/// and a busy database is not an error worth surfacing to the user.
+fn checkpoint_wal(conn: &Connection) -> Option<String> {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log_pages, checkpointed)) if busy == 0 => {
+            Some(format!("checkpointed {checkpointed}/{log_pages} WAL pages"))
+        }
+        Ok(_) => Some("WAL checkpoint skipped: database busy".into()),
+        Err(error) => Some(format!("WAL checkpoint failed: {error}")),
+    }
 }
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
+}
+
+/// The UTC shape `timeline.mjs` prints for `covers_from` / `covers_to`, so the
+/// manifest below is a drop-in substitute for the query it runs.
+fn iso_utc_seconds(ms: i64) -> Option<String> {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+/// The Hermes switch files and the exclusion list all hang off the user profile.
+fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+const AGENT_MANIFEST_FILE: &str = "agent-status.json";
+
+fn agent_manifest_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(db_path(app)?
+        .parent()
+        .ok_or("Database has no parent directory")?
+        .join(AGENT_MANIFEST_FILE))
+}
+
+/// Build the coverage manifest an external reader needs.
+///
+/// This is the same set of facts `timeline.mjs status` computes, and it costs
+/// that reader a 142 MB copy of the database and its WAL to obtain. Writing it
+/// out on every import turns that into a 1 KB file read, and — more importantly —
+/// makes the SNAPSHOT/staleness edge legible without opening anything at all.
+fn build_agent_manifest(app: &AppHandle, conn: &Connection) -> Result<serde_json::Value, String> {
+    let db = db_path(app)?;
+    let (covers_from_ms, covers_to_ms, visits): (Option<i64>, Option<i64>, i64) = conn
+        .query_row(
+            r#"
+            SELECT MIN(v.visit_time_ms), MAX(v.visit_time_ms), COUNT(v.id)
+            FROM visits v JOIN sources s ON s.id = v.source_id
+            WHERE s.excluded = 0
+            "#,
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("Failed to read coverage: {error}"))?;
+
+    // Deliberately a SECOND number. `visits` above counts only active sources,
+    // matching what every aggregate in this app and in timeline.mjs's
+    // `loadVisits` actually sums. But timeline.mjs's own `readMeta` counts
+    // `FROM visits` with no join, so its `status.visits` INCLUDES excluded
+    // sources and disagrees with its own `summary`. Measured 2026-08-01 with one
+    // source excluded: 94017 active vs 94098 total. Publishing both means a
+    // reader can reconcile the two instead of discovering the gap by surprise.
+    let visits_including_excluded: i64 = conn
+        .query_row("SELECT COUNT(*) FROM visits", [], |row| row.get(0))
+        .unwrap_or(0);
+
+    let sources = list_sources_inner(conn)?;
+    let last_import = sources
+        .iter()
+        .filter_map(|source| source.last_import_at.clone())
+        .max();
+    let stale_days = last_import
+        .as_deref()
+        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days());
+
+    let counted = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap_or(0) };
+    let file_len = |path: &PathBuf| fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let wal = PathBuf::from(format!("{}-wal", db.to_string_lossy()));
+
+    Ok(serde_json::json!({
+        "type": "chromium-history-timeline-agent-status",
+        "generated_at": now_rfc3339(),
+        "schema_version": SCHEMA_VERSION,
+        "read_contract_version": READ_CONTRACT_VERSION,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "db_path": db.to_string_lossy(),
+        "db_bytes": file_len(&db),
+        "wal_bytes": file_len(&wal),
+        "visits": visits,
+        "visits_including_excluded": visits_including_excluded,
+        "excluded_sources": sources.iter().filter(|source| source.excluded).count(),
+        "pages": counted("SELECT COUNT(*) FROM pages"),
+        "covers_from": covers_from_ms.and_then(iso_utc_seconds),
+        "covers_to": covers_to_ms.and_then(iso_utc_seconds),
+        "covers_from_ms": covers_from_ms,
+        "covers_to_ms": covers_to_ms,
+        "last_import_at": last_import,
+        // As of `generated_at`. A reader that wants this exact should recompute
+        // it from `last_import_at`, which does not go stale sitting on disk.
+        "stale_days_at_write": stale_days,
+        "sources": sources.iter().map(|source| serde_json::json!({
+            "browser": source.browser,
+            "profile": source.profile_name,
+            "excluded": source.excluded,
+            "last_import_at": source.last_import_at,
+            "visits": source.visit_count,
+        })).collect::<Vec<_>>(),
+        "curated": {
+            "pinned": counted("SELECT COUNT(*) FROM pages WHERE pinned = 1"),
+            "tagged": counted("SELECT COUNT(*) FROM pages WHERE tags_json NOT IN ('', '[]')"),
+            "noted": counted("SELECT COUNT(*) FROM pages WHERE note <> ''"),
+        },
+        "views": {
+            "visits": "agent_visits",
+            "pages": "agent_pages",
+            "sources": "agent_sources",
+        },
+        "notes": [
+            "SNAPSHOT, NOT A FEED: this database only changes when the user opens the app and imports. Anything after covers_to is absent here, which is not the same as no browsing.",
+            "Read through the agent_* views, not the raw tables. The views are a versioned contract; the tables underneath are free to change.",
+            "agent_visits already excludes sources marked excluded.",
+            "`visits` counts ACTIVE sources only, matching every aggregate. `visits_including_excluded` is the raw table count. They differ only when excluded_sources > 0 — note that timeline.mjs's own `status` reports the raw count while its `summary` and `top` report the active one.",
+            "This file is rewritten on every import and on app start. If it is much older than last_import_at, the app has not run since.",
+        ],
+    }))
+}
+
+/// Write the manifest beside the database. Never fails a caller: a read-only
+/// data directory should not break an import.
+fn write_agent_manifest(app: &AppHandle, conn: &Connection) -> Option<String> {
+    let path = agent_manifest_path(app).ok()?;
+    let manifest = build_agent_manifest(app, conn).ok()?;
+    let body = serde_json::to_string_pretty(&manifest).ok()?;
+    match fs::write(&path, body) {
+        Ok(()) => Some(path.to_string_lossy().to_string()),
+        Err(_) => None,
+    }
 }
 
 fn format_ms(ms: i64) -> String {
@@ -353,6 +677,25 @@ fn format_ms(ms: i64) -> String {
         .single()
         .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "Unknown".into())
+}
+
+/// Turn a pair of `YYYY-MM-DD` strings into millisecond bounds in the LOCAL
+/// zone, so a window reads the same way it is displayed. An unparseable or
+/// absent bound means "open on that side".
+fn local_day_bounds(date_from: Option<&str>, date_to: Option<&str>) -> (i64, i64) {
+    let start = date_from
+        .and_then(|date| chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok())
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .and_then(|naive| Local.from_local_datetime(&naive).single())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(i64::MIN);
+    let end = date_to
+        .and_then(|date| chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok())
+        .and_then(|day| day.and_hms_milli_opt(23, 59, 59, 999))
+        .and_then(|naive| Local.from_local_datetime(&naive).single())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(i64::MAX);
+    (start, end)
 }
 
 fn day_key(ms: i64) -> String {
@@ -364,6 +707,11 @@ fn day_key(ms: i64) -> String {
 
 fn chrome_time_to_unix_ms(chrome_us: i64) -> i64 {
     chrome_us.div_euclid(1000) - CHROME_EPOCH_TO_UNIX_MS
+}
+
+/// The inverse, for pushing an import watermark back down into a Chromium query.
+fn unix_ms_to_chrome_time(unix_ms: i64) -> i64 {
+    (unix_ms + CHROME_EPOCH_TO_UNIX_MS) * 1000
 }
 
 fn normalize_url(value: &str) -> String {
@@ -821,9 +1169,26 @@ fn init_app(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<AppSumm
     if favicon_count == 0 {
         let _ = refresh_favicons_from_sources(&app, &mut conn);
     }
+    // Start of run: collapse whatever the last session left in the WAL and
+    // republish the manifest, so a reader arriving before the user imports
+    // anything still gets a cheap, current answer.
+    let _ = checkpoint_wal(&conn);
+    let manifest_path = write_agent_manifest(&app, &conn);
+
+    let sources = list_sources_inner(&conn)?;
+    let last_import_at = sources
+        .iter()
+        .filter_map(|source| source.last_import_at.clone())
+        .max();
+    let stale_days = last_import_at
+        .as_deref()
+        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days());
+
     Ok(AppSummary {
         db_path: db_path(&app)?.to_string_lossy().to_string(),
-        sources: list_sources_inner(&conn)?,
+        importable_sources: sources.iter().filter(|source| !source.excluded).count(),
+        sources,
         total_visits: conn
             .query_row("SELECT COUNT(*) FROM visits", [], |row| row.get(0))
             .unwrap_or(0),
@@ -837,6 +1202,9 @@ fn init_app(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<AppSumm
                 |row| row.get(0),
             )
             .unwrap_or(0),
+        last_import_at,
+        stale_days,
+        manifest_path,
     })
 }
 
@@ -869,6 +1237,73 @@ fn import_profile(
     state: tauri::State<'_, AppState>,
     profile_path: String,
     browser: Option<String>,
+) -> Result<ImportReport, String> {
+    // The explicit per-profile Import stays exhaustive: it is the one that has to
+    // be able to pick up rows a browser backfilled behind the watermark.
+    import_profile_inner(&app, &state, profile_path, browser, false)
+}
+
+/// Re-import every registered, non-excluded source in one go.
+///
+/// The whole "SNAPSHOT, NOT A FEED" caveat that external readers have to attach
+/// to every number out of this database exists because refreshing it was a
+/// four-step manual chore per profile. One call makes it a button, so the
+/// snapshot can be current whenever the app is opened.
+#[tauri::command]
+fn refresh_all_sources(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<RefreshReport, String> {
+    // Collect first and release the lock: the import path takes it itself.
+    let targets: Vec<(String, String)> = {
+        let conn = state.db.lock().map_err(|error| error.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT profile_path, browser FROM sources WHERE excluded = 0 ORDER BY browser, profile_name")
+            .map_err(|error| format!("Failed to list sources: {error}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| format!("Failed to read sources: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to map sources: {error}"))?
+    };
+
+    let mut imported = Vec::new();
+    let mut failures = Vec::new();
+    let mut inserted_visits = 0usize;
+    for (profile_path, browser) in targets {
+        // Incremental: read only visits at or after what this source already
+        // holds. A full re-scan of every profile took ~3 minutes measured over
+        // 94k visits, which is too slow to be the thing that keeps the snapshot
+        // current — and being current is the entire point of this command.
+        match import_profile_inner(&app, &state, profile_path.clone(), Some(browser), true) {
+            Ok(report) => {
+                inserted_visits += report.inserted_visits;
+                imported.push(report);
+            }
+            // One locked or moved profile must not abort the others.
+            Err(error) => failures.push(format!("{profile_path}: {error}")),
+        }
+    }
+
+    let manifest_path = {
+        let conn = state.db.lock().map_err(|error| error.to_string())?;
+        write_agent_manifest(&app, &conn)
+    };
+    Ok(RefreshReport {
+        sources_refreshed: imported.len(),
+        inserted_visits,
+        failures,
+        reports: imported,
+        manifest_path,
+    })
+}
+
+fn import_profile_inner(
+    app: &AppHandle,
+    state: &tauri::State<'_, AppState>,
+    profile_path: String,
+    browser: Option<String>,
+    incremental: bool,
 ) -> Result<ImportReport, String> {
     let profile = PathBuf::from(&profile_path);
     let history = profile.join("History");
@@ -926,23 +1361,45 @@ fn import_profile(
 
     let browser_conn = Connection::open_with_flags(&copy_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("Failed to open copied History database: {error}"))?;
-    let mut stmt = browser_conn
-        .prepare(
-            r#"
-            SELECT visits.id, urls.url, COALESCE(urls.title, ''), visits.visit_time,
-                   COALESCE(visits.transition, 0)
-            FROM visits
-            JOIN urls ON urls.id = visits.url
-            WHERE visits.visit_time > 0 AND urls.url <> ''
-            ORDER BY visits.visit_time ASC
-            "#,
+
+    // The floor for an incremental run: the newest visit this source already
+    // holds, in Chromium's own epoch. Inclusive, because a visit landing exactly
+    // on the watermark must not be skipped — UNIQUE(source_id, browser_visit_id)
+    // makes re-reading it free.
+    let since_chrome_us = if incremental {
+        conn.query_row(
+            "SELECT MAX(visit_time_ms) FROM visits WHERE source_id = ?1",
+            [source_id],
+            |row| row.get::<_, Option<i64>>(0),
         )
+        .ok()
+        .flatten()
+        .map(unix_ms_to_chrome_time)
+    } else {
+        None
+    };
+
+    let sql = r#"
+        SELECT visits.id, urls.url, COALESCE(urls.title, ''), visits.visit_time,
+               COALESCE(visits.transition, 0)
+        FROM visits
+        JOIN urls ON urls.id = visits.url
+        WHERE visits.visit_time > 0 AND urls.url <> ''
+        "#;
+    let sql = match since_chrome_us {
+        Some(_) => format!("{sql} AND visits.visit_time >= ?1 ORDER BY visits.visit_time ASC"),
+        None => format!("{sql} ORDER BY visits.visit_time ASC"),
+    };
+    let mut stmt = browser_conn
+        .prepare(&sql)
         .map_err(|error| format!("Failed to read Chromium history schema: {error}"))?;
 
     let tx = conn.transaction().map_err(|error| error.to_string())?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|error| format!("Failed to query copied History: {error}"))?;
+    let mut rows = match since_chrome_us {
+        Some(floor) => stmt.query(params![floor]),
+        None => stmt.query([]),
+    }
+    .map_err(|error| format!("Failed to query copied History: {error}"))?;
     let mut total_seen = 0usize;
     let mut inserted_visits = 0usize;
     let mut skipped_duplicates = 0usize;
@@ -993,15 +1450,22 @@ fn import_profile(
 
     let _favicons_imported = import_favicons(&tx, &profile, &temp_dir, source_id, suffix)?;
 
+    // Only recompute the pages this run could have changed. On a full import the
+    // floor is 0 and this is every page of the source, as before; on an
+    // incremental run it is the handful just touched, instead of all 57k.
+    let aggregate_floor = since_chrome_us.map(chrome_time_to_unix_ms).unwrap_or(i64::MIN);
     tx.execute(
         r#"
         UPDATE pages SET
           visit_count = (SELECT COUNT(*) FROM visits WHERE visits.page_id = pages.id),
           first_visit_ms = (SELECT MIN(visit_time_ms) FROM visits WHERE visits.page_id = pages.id),
           last_visit_ms = (SELECT MAX(visit_time_ms) FROM visits WHERE visits.page_id = pages.id)
-        WHERE id IN (SELECT DISTINCT page_id FROM visits WHERE source_id = ?1)
+        WHERE id IN (
+            SELECT DISTINCT page_id FROM visits
+            WHERE source_id = ?1 AND visit_time_ms >= ?2
+        )
         "#,
-        [source_id],
+        params![source_id, aggregate_floor],
     )
     .map_err(|error| format!("Failed to refresh page aggregates: {error}"))?;
     tx.execute(
@@ -1012,13 +1476,156 @@ fn import_profile(
     tx.commit().map_err(|error| format!("Failed to commit import: {error}"))?;
 
     let _ = fs::remove_file(&copy_path);
+    // An import is the one moment the WAL is guaranteed to have grown, and the
+    // one moment the manifest is guaranteed to be out of date. Do both here so
+    // an external reader never has to pay for either.
+    let checkpoint = checkpoint_wal(&conn);
+    let manifest_path = write_agent_manifest(app, &conn);
     Ok(ImportReport {
         source: source_info(&conn, source_id)?,
         copied_from: history.to_string_lossy().to_string(),
         total_seen,
         inserted_visits,
         skipped_duplicates,
+        checkpoint,
+        manifest_path,
+        incremental: since_chrome_us.is_some(),
     })
+}
+
+/// Parse `hermes-status/browse-exclude.txt` the way the reader does: strip `#`
+/// comments, lowercase, drop a leading `*.`, ignore blanks.
+fn read_browse_excludes(path: &PathBuf) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| {
+            let cleaned = line.split('#').next().unwrap_or("").trim().to_lowercase();
+            // One leading `*.` only — matching the reader's `replace(/^\*\./, '')`
+            // rather than trimming repeats, so both sides agree exactly.
+            cleaned
+                .strip_prefix("*.")
+                .map(str::to_string)
+                .unwrap_or(cleaned)
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Report the agent-facing surface of this database, and how much of it the
+/// user's own redaction list removes.
+///
+/// The exclusion file and the two opt-out switches live outside this app and
+/// govern what any reader is allowed to surface. Showing them here means the
+/// app that holds the data can answer "what would an agent actually see" without
+/// the user having to go read a text file in another directory to find out.
+#[tauri::command]
+fn agent_access_info(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentAccessInfo, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let home = home_dir();
+    let exclude_file = home.join("hermes-status").join("browse-exclude.txt");
+    let excluded_domains = read_browse_excludes(&exclude_file);
+
+    // Count what the USER list removes. The reader also applies a built-in
+    // sensitive-token list that lives in its own source, so this is a floor and
+    // is labelled as such in the UI rather than presented as the whole picture.
+    let (matched_domains, matched_visits) = if excluded_domains.is_empty() {
+        (0, 0)
+    } else {
+        let clauses = excluded_domains
+            .iter()
+            .map(|_| "(p.domain = ? OR p.domain LIKE '%.' || ?)")
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut binds: Vec<String> = Vec::new();
+        for domain in &excluded_domains {
+            binds.push(domain.clone());
+            binds.push(domain.clone());
+        }
+        let sql = format!(
+            r#"
+            SELECT COUNT(DISTINCT p.domain), COUNT(v.id)
+            FROM visits v
+            JOIN pages p ON p.id = v.page_id
+            JOIN sources s ON s.id = v.source_id
+            WHERE s.excluded = 0 AND ({clauses})
+            "#
+        );
+        conn.query_row(&sql, rusqlite::params_from_iter(binds.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap_or((0, 0))
+    };
+
+    let db = db_path(&app)?;
+    let wal = PathBuf::from(format!("{}-wal", db.to_string_lossy()));
+    let manifest = agent_manifest_path(&app)?;
+    let manifest_written_at = fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .and_then(|value| {
+            value
+                .get("generated_at")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+    let meta_int = |key: &str| -> i64 {
+        conn.query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+    };
+
+    Ok(AgentAccessInfo {
+        manifest_path: manifest.to_string_lossy().to_string(),
+        manifest_written_at,
+        db_path: db.to_string_lossy().to_string(),
+        db_bytes: fs::metadata(&db).map(|meta| meta.len()).unwrap_or(0),
+        wal_bytes: fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0),
+        schema_version: meta_int("schema_version"),
+        read_contract_version: meta_int("read_contract_version"),
+        views: vec![
+            "agent_visits".into(),
+            "agent_pages".into(),
+            "agent_sources".into(),
+        ],
+        exclude_file: exclude_file.to_string_lossy().to_string(),
+        exclude_file_exists: exclude_file.is_file(),
+        excluded_domains,
+        matched_domains,
+        matched_visits,
+        optout: home.join(".browse-optout").is_file(),
+        paused: home.join(".activity-pause").is_file(),
+    })
+}
+
+/// Fold the WAL back in and refresh the manifest without importing anything.
+#[tauri::command]
+fn compact_for_agents(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let db = db_path(&app)?;
+    let wal = PathBuf::from(format!("{}-wal", db.to_string_lossy()));
+    let before = fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0);
+    let checkpoint = checkpoint_wal(&conn);
+    let after = fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0);
+    let manifest_path = write_agent_manifest(&app, &conn);
+    Ok(serde_json::json!({
+        "checkpoint": checkpoint,
+        "walBytesBefore": before,
+        "walBytesAfter": after,
+        "manifestPath": manifest_path,
+    }))
 }
 
 #[tauri::command]
@@ -1233,8 +1840,15 @@ fn get_saved_context(state: tauri::State<'_, AppState>) -> Result<Vec<SavedItem>
 }
 
 #[tauri::command]
-fn list_sites(state: tauri::State<'_, AppState>) -> Result<Vec<SiteItem>, String> {
+fn list_sites(
+    state: tauri::State<'_, AppState>,
+    input: Option<SitesInput>,
+) -> Result<SitesResponse, String> {
+    let input = input.unwrap_or_default();
+    let (window_start, window_end) =
+        local_day_bounds(input.date_from.as_deref(), input.date_to.as_deref());
     let conn = state.db.lock().map_err(|error| error.to_string())?;
+
     let mut stmt = conn
         .prepare(
             r#"
@@ -1243,24 +1857,28 @@ fn list_sites(state: tauri::State<'_, AppState>) -> Result<Vec<SiteItem>, String
                    COUNT(v.id) AS visit_count,
                    MIN(v.visit_time_ms) AS first_visit_ms,
                    MAX(v.visit_time_ms) AS last_visit_ms,
-                   SUM(CASE WHEN p.pinned = 1 OR p.note <> '' OR p.tags_json <> '[]' THEN 1 ELSE 0 END) AS saved_count,
+                   COUNT(DISTINCT CASE WHEN p.pinned = 1 OR p.note <> '' OR p.tags_json <> '[]' THEN p.id END) AS saved_pages,
                    COUNT(DISTINCT v.source_id) AS source_count,
+                   COUNT(DISTINCT date(v.visit_time_ms / 1000, 'unixepoch', 'localtime')) AS active_days,
+                   group_concat(DISTINCT s.browser) AS browsers,
                    f.data_url
             FROM pages p
             JOIN visits v ON v.page_id = p.id
             JOIN sources s ON s.id = v.source_id
             LEFT JOIN favicons f ON f.domain = p.domain
             WHERE s.excluded = 0 AND p.domain <> ''
+              AND v.visit_time_ms BETWEEN ?1 AND ?2
             GROUP BY p.domain
             ORDER BY visit_count DESC, p.domain ASC
             "#,
         )
         .map_err(|error| format!("Failed to prepare sites query: {error}"))?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![window_start, window_end], |row| {
             let domain: String = row.get(0)?;
             let first: Option<i64> = row.get(3)?;
             let last: Option<i64> = row.get(4)?;
+            let browsers: Option<String> = row.get(8)?;
             Ok(SiteItem {
                 parent_domain: parent_domain_for(&domain),
                 domain,
@@ -1272,12 +1890,103 @@ fn list_sites(state: tauri::State<'_, AppState>) -> Result<Vec<SiteItem>, String
                 last_visit: last.map(format_ms),
                 saved_count: row.get(5)?,
                 source_count: row.get(6)?,
-                favicon: row.get(7)?,
+                active_days: row.get(7)?,
+                browsers: browsers
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect(),
+                favicon: row.get(9)?,
             })
         })
         .map_err(|error| format!("Failed to read sites: {error}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to map sites: {error}"))
+    let sites = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to map sites: {error}"))?;
+
+    let coverage = sites_coverage(
+        &conn,
+        input.date_from.clone(),
+        input.date_to.clone(),
+        window_start,
+        window_end,
+    )?;
+    Ok(SitesResponse { sites, coverage })
+}
+
+fn sites_coverage(
+    conn: &Connection,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    window_start: i64,
+    window_end: i64,
+) -> Result<SitesCoverage, String> {
+    let (data_first, data_last, data_visits) = conn
+        .query_row(
+            r#"
+            SELECT MIN(v.visit_time_ms), MAX(v.visit_time_ms), COUNT(v.id)
+            FROM visits v
+            JOIN sources s ON s.id = v.source_id
+            WHERE s.excluded = 0
+            "#,
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("Failed to read database coverage: {error}"))?;
+
+    let (window_first, window_last, window_visits, window_pages, window_domains, window_active_days) =
+        conn.query_row(
+            r#"
+            SELECT MIN(v.visit_time_ms),
+                   MAX(v.visit_time_ms),
+                   COUNT(v.id),
+                   COUNT(DISTINCT p.id),
+                   COUNT(DISTINCT p.domain),
+                   COUNT(DISTINCT date(v.visit_time_ms / 1000, 'unixepoch', 'localtime'))
+            FROM visits v
+            JOIN pages p ON p.id = v.page_id
+            JOIN sources s ON s.id = v.source_id
+            WHERE s.excluded = 0 AND p.domain <> ''
+              AND v.visit_time_ms BETWEEN ?1 AND ?2
+            "#,
+            params![window_start, window_end],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("Failed to read window coverage: {error}"))?;
+
+    Ok(SitesCoverage {
+        date_from,
+        date_to,
+        data_first_ms: data_first,
+        data_last_ms: data_last,
+        data_first: data_first.map(format_ms),
+        data_last: data_last.map(format_ms),
+        data_visits,
+        window_first_ms: window_first,
+        window_last_ms: window_last,
+        window_first: window_first.map(format_ms),
+        window_last: window_last.map(format_ms),
+        window_visits,
+        window_pages,
+        window_domains,
+        window_active_days,
+    })
 }
 
 #[tauri::command]
@@ -1996,6 +2705,9 @@ pub fn run() {
             list_agent_requests,
             list_sites,
             list_sources,
+            refresh_all_sources,
+            agent_access_info,
+            compact_for_agents,
             local_interface_info,
             get_llm_defaults,
             llm_activity_patterns,
@@ -2012,4 +2724,187 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------------------------------------------------- import watermark --
+    //
+    // The incremental refresh converts a stored unix-ms watermark back into
+    // Chromium's microsecond epoch to use as a query floor. Microseconds are
+    // lost on the way in, so the roundtrip can only be checked for DIRECTION:
+    // a floor that lands EARLIER re-reads a few rows the UNIQUE constraint then
+    // discards, but a floor that lands LATER silently skips real visits.
+
+    #[test]
+    fn chrome_time_roundtrip_never_moves_the_floor_forward() {
+        // Includes microsecond remainders 0..999 around a realistic 2026 value.
+        let base: i64 = 13_800_000_000_000_000;
+        for offset in [0, 1, 499, 500, 999, 1000, 123_456, 999_999] {
+            let original = base + offset;
+            let unix_ms = chrome_time_to_unix_ms(original);
+            let floor = unix_ms_to_chrome_time(unix_ms);
+            assert!(
+                floor <= original,
+                "floor {floor} moved past original {original}; visits at the boundary would be skipped",
+            );
+            assert!(
+                original - floor < 1000,
+                "floor {floor} slipped more than a millisecond behind {original}",
+            );
+        }
+    }
+
+    #[test]
+    fn chrome_time_converts_a_known_instant() {
+        // 2026-01-01T00:00:00Z == 1767225600000 unix ms.
+        let unix_ms = 1_767_225_600_000;
+        assert_eq!(chrome_time_to_unix_ms(unix_ms_to_chrome_time(unix_ms)), unix_ms);
+    }
+
+    #[test]
+    fn chrome_time_handles_the_epoch_and_negatives() {
+        assert_eq!(chrome_time_to_unix_ms(0), -CHROME_EPOCH_TO_UNIX_MS);
+        // div_euclid, not integer division: a pre-1970 value must round down,
+        // never toward zero, or the floor would move forward again.
+        assert_eq!(chrome_time_to_unix_ms(-1), -CHROME_EPOCH_TO_UNIX_MS - 1);
+    }
+
+    // ------------------------------------------------------- window bounds --
+
+    #[test]
+    fn local_day_bounds_are_open_on_a_missing_side() {
+        let (lo, hi) = local_day_bounds(None, None);
+        assert_eq!((lo, hi), (i64::MIN, i64::MAX));
+        let (lo, _) = local_day_bounds(Some("2026-03-01"), None);
+        assert!(lo > i64::MIN);
+        let (_, hi) = local_day_bounds(None, Some("2026-03-01"));
+        assert!(hi < i64::MAX);
+    }
+
+    #[test]
+    fn local_day_bounds_cover_the_whole_end_day() {
+        let (lo, hi) = local_day_bounds(Some("2026-03-01"), Some("2026-03-01"));
+        assert!(hi > lo, "a single-day window must not be empty");
+        // 24h minus the last millisecond.
+        assert_eq!(hi - lo, 86_400_000 - 1);
+    }
+
+    #[test]
+    fn local_day_bounds_ignore_unparseable_dates() {
+        // A malformed date must open that side, never produce a garbage instant.
+        assert_eq!(local_day_bounds(Some("not-a-date"), None).0, i64::MIN);
+        assert_eq!(local_day_bounds(Some(""), None).0, i64::MIN);
+        assert_eq!(local_day_bounds(None, Some("2026-13-45")).1, i64::MAX);
+    }
+
+    #[test]
+    fn local_day_bounds_tolerate_a_reversed_range() {
+        // The UI can produce from > to. It must yield an empty window, not panic.
+        let (lo, hi) = local_day_bounds(Some("2026-06-01"), Some("2026-01-01"));
+        assert!(lo > hi, "a reversed range should select nothing");
+    }
+
+    // -------------------------------------------------------------- domains --
+
+    #[test]
+    fn domain_for_strips_www_and_survives_junk() {
+        assert_eq!(domain_for("https://www.example.com/a?b=c"), "example.com");
+        assert_eq!(domain_for("http://sub.example.co.uk/"), "sub.example.co.uk");
+        assert_eq!(domain_for("not a url"), "");
+        assert_eq!(domain_for(""), "");
+        // Non-web schemes have no host and must not become a fake domain.
+        assert_eq!(domain_for("about:blank"), "");
+        assert_eq!(domain_for("file:///C:/tmp/x.html"), "");
+    }
+
+    #[test]
+    fn parent_domain_for_groups_ordinary_domains() {
+        assert_eq!(parent_domain_for("example.com"), "example.com");
+        assert_eq!(parent_domain_for("mail.google.com"), "google.com");
+        assert_eq!(parent_domain_for("a.b.c.example.com"), "example.com");
+        assert_eq!(parent_domain_for("localhost"), "localhost");
+        assert_eq!(parent_domain_for(""), "");
+    }
+
+    #[test]
+    fn parent_domain_for_is_wrong_on_multi_part_public_suffixes() {
+        // KNOWN LIMITATION, asserted so it is a decision and not a surprise:
+        // "last two labels" has no public-suffix list behind it, so every
+        // *.co.uk site collapses into one bogus "co.uk" group on the Sites tab.
+        assert_eq!(parent_domain_for("news.bbc.co.uk"), "co.uk");
+        assert_eq!(parent_domain_for("shop.amazon.co.jp"), "co.jp");
+        // Single-label suffixes, which is nearly all of this database, are fine.
+        assert_eq!(parent_domain_for("posti.fi"), "posti.fi");
+    }
+
+    // ------------------------------------------------ hermes exclusion list --
+    //
+    // Must agree with readExcludes() in hermes-tools/lib/browsing.mjs, or the
+    // app reports a different redaction picture than the reader applies.
+
+    #[test]
+    fn browse_excludes_match_the_reader_parser() {
+        let dir = std::env::temp_dir().join(format!("cht-excludes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("browse-exclude.txt");
+        std::fs::write(
+            &file,
+            "# a comment\n\
+             \n\
+             Example.COM\n\
+             *.bank.fi\n\
+             trailing.fi   # inline comment\n\
+             \t\n\
+             *.*.weird.fi\n",
+        )
+        .unwrap();
+
+        let parsed = read_browse_excludes(&file);
+        assert_eq!(
+            parsed,
+            vec![
+                "example.com".to_string(),   // lowercased
+                "bank.fi".to_string(),       // one leading "*." removed
+                "trailing.fi".to_string(),   // inline comment stripped
+                "*.weird.fi".to_string(),    // only ONE "*." removed, as in JS
+            ],
+            "comments, blanks, case and the single *. strip must all match the reader",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn browse_excludes_absent_file_is_empty_not_an_error() {
+        assert!(read_browse_excludes(&PathBuf::from("nope-does-not-exist.txt")).is_empty());
+    }
+
+    // ----------------------------------------------------------- manifest --
+
+    #[test]
+    fn iso_utc_seconds_matches_the_readers_format() {
+        // timeline.mjs prints new Date(ms).toISOString().slice(0, 19).
+        assert_eq!(
+            iso_utc_seconds(1_767_225_600_000).as_deref(),
+            Some("2026-01-01T00:00:00"),
+        );
+        assert_eq!(iso_utc_seconds(0).as_deref(), Some("1970-01-01T00:00:00"));
+    }
+
+    #[test]
+    fn normalize_url_only_trims() {
+        assert_eq!(normalize_url("  https://x.test/a  "), "https://x.test/a");
+    }
+
+    #[test]
+    fn base64_encode_matches_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0x00, 0xff, 0x10]), "AP8Q");
+    }
 }
