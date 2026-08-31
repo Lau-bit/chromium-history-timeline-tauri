@@ -30,3 +30,18 @@ Thumbs.db
 # against the real imported browsing database, so the result file can contain
 # real page titles/domains and must never be committed.
 tests/ui-test-results.json
+
+# --- secrets / local config (do not commit) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.npmrc
+api-token.txt
+.*-config.json
+*-config.local.json
+
