@@ -22,6 +22,8 @@ export const addDays = (day, count) => text(utc(day) + count * DAY_MS);
 export const dayCount = (from, to) => Math.round((utc(to) - utc(from)) / DAY_MS) + 1;
 /// 0 is Monday.
 export const weekday = (day) => (new Date(utc(day)).getUTCDay() + 6) % 7;
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+export const weekdayName = (day) => WEEKDAYS[weekday(day)];
 const monthEnd = (month) => text(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0));
 
 export function formatDay(day) {
@@ -136,13 +138,139 @@ export function buckets(overview, from, to, unit) {
   return all;
 }
 
+/// Every hour of a few days as a bucket of its own, from the single visits: the overview only
+/// knows the days of a site. `hour` is what tells these from the buckets above.
+export function hourBuckets(visits, from, to) {
+  const all = [];
+  for (let day = from; day <= to; day = addDays(day, 1)) {
+    for (let hour = 0; hour < 24; hour += 1) all.push({ from: day, to: day, hour, visits: 0, sites: new Map() });
+  }
+  for (const visit of visits) {
+    if (visit.day < from || visit.day > to) continue;
+    const sum = all[(dayCount(from, visit.day) - 1) * 24 + hourOf(visit)];
+    const site = siteOf(visit);
+    sum.visits += 1;
+    sum.sites.set(site, (sum.sites.get(site) ?? 0) + 1);
+  }
+  return all;
+}
+/// The hour and the site a single visit counts for; its time is "2026-01-18 15:03".
+export const hourOf = (visit) => Number(visit.visitTime.slice(11, 13));
+export const siteOf = (visit) => rootDomain(visit.domain || "unknown");
+
 /// Day, week or month: the finest whose cells are still `narrowest` pixels wide.
 export function unitFor(days, width, narrowest = 5) {
   const perDay = width / Math.max(1, days);
   return perDay >= narrowest ? "day" : perDay * 7 >= narrowest ? "week" : "month";
 }
 
-/// Steps for colouring by amount: half of what is there is in the lowest, the top 3 % in the
+/// The first day of every month from one day to another; the first is `from` itself.
+export function monthStarts(from, to) {
+  const days = [];
+  for (let day = from; day <= to; day = addDays(periodRange(periodOf(day, "month"), "month").to, 1)) days.push(day);
+  return days;
+}
+
+/// How many visits there are from one day to another.
+export const visitsBetween = (overview, from, to) => overview.days.reduce((sum, { day, visits }) => (day >= from && day <= to ? sum + visits : sum), 0);
+
+/// The columns of a time axis between `left` and `right`, one per bucket. All are equally wide, so
+/// every cell is whole: also the first and the last week, of which the dates may hold a single day.
+///
+/// An edge is the place before a column, counted from 0. `xAt(edge)` is the middle of the gap there.
+/// A month or a browser that starts in the middle of a week starts at the nearer edge of it, never
+/// inside a cell. `dots`: screen pixels per pixel, cells begin and end on whole ones.
+export function columns(parts, left, right, dots = 1) {
+  const [from, to] = [parts[0].from, parts.at(-1).to];
+  const snap = (x) => Math.round(x * dots) / dots;
+  const wide = (right - left) / parts.length;
+  const gap = Math.max(1, Math.round(dots * (wide > 6 ? 1 : 0.4))) / dots;
+  const boxes = parts.map((_, index) => {
+    const x = snap(left + index * wide);
+    return { x, width: Math.max(1 / dots, snap(left + (index + 1) * wide) - x - gap) };
+  });
+  const edgeOf = (day) => {
+    if (day > to) return parts.length;
+    if (parts[0].hour !== undefined) return Math.max(0, dayCount(from, day) - 1) * 24;
+    const index = Math.max(0, parts.findLastIndex((part) => part.from <= day));
+    const before = dayCount(parts[index].from, day) - 1;
+    return before * 2 >= dayCount(parts[index].from, parts[index].to) ? index + 1 : index;
+  };
+  const xAt = (edge) => (edge >= parts.length ? right : boxes[edge].x - (edge ? gap / 2 : 0));
+  const find = (x) => (x < left || x > right ? -1 : boxes.findLastIndex((box) => box.x <= x));
+  return { boxes, gap, edgeOf, xAt, xOf: (day) => xAt(edgeOf(day)), find };
+}
+
+/// What stands along a time axis: { edge, name, from, to, main, strong }. `from` and `to` are the
+/// dates a name stands for, `main` ones get their room first, and a `strong` one has the brighter line.
+export function ticks(parts, edgeOf) {
+  const [from, to] = [parts[0].from, parts.at(-1).to];
+  const days = dayCount(from, to);
+  const number = (day) => String(Number(day.slice(8)));
+  const each = (step, first, make) => {
+    const all = [];
+    for (let day = first; day <= to; day = addDays(day, step)) all.push(make(day));
+    return all;
+  };
+  if (parts[0].hour !== undefined) {
+    if (days === 1) return parts.map(({ hour }) => ({ edge: hour, name: `${String(hour).padStart(2, "0")}:00`, main: hour % 6 === 0, strong: hour % 6 === 0 }));
+    return each(1, from, (day) => ({ edge: edgeOf(day), name: `${weekdayName(day)} ${number(day)} ${monthName(day)}`, from: day, to: day, main: true, strong: true }));
+  }
+  if (parts.length === days && days <= 45) {
+    return each(1, from, (day) => {
+      const starts = day === from || number(day) === "1";
+      return { edge: edgeOf(day), name: starts ? `${number(day)} ${monthName(day)}` : number(day), from: day, to: day, main: starts, strong: weekday(day) === 0 };
+    });
+  }
+  const months = monthStarts(from, to).map((day, index) => {
+    const end = periodRange(periodOf(day, "month"), "month").to;
+    const name = index === 0 || day.slice(5, 7) === "01" ? `${monthName(day)} ${day.slice(0, 4)}` : monthName(day);
+    return { edge: edgeOf(day), name, from: day, to: end < to ? end : to, main: true, strong: true };
+  });
+  if (parts.length !== days) return months;
+  const mondays = each(7, addDays(from, (7 - weekday(from)) % 7), (day) => ({ edge: edgeOf(day), name: number(day), from: day, to: addDays(day, 6) < to ? addDays(day, 6) : to, main: false, strong: false }));
+  return [...months, ...mondays.filter((week) => !months.some((month) => month.edge === week.edge))];
+}
+
+const SPANS = { year: "1 year", quarter: "3 months", month: "1 month", week: "1 week", day: "1 day" };
+
+/// The year, quarter, month, week or day around a day, cut at the ends of the history.
+function spanOf(day, unit, first, last) {
+  let { from, to } = unit === "quarter" ? {} : periodRange(periodOf(day, unit), unit);
+  if (unit === "quarter") {
+    const start = Math.floor((Number(day.slice(5, 7)) - 1) / 3) * 3 + 1;
+    const month = (number) => `${day.slice(0, 4)}-${String(number).padStart(2, "0")}`;
+    [from, to] = [`${month(start)}-01`, monthEnd(month(start + 2))];
+  }
+  return { from: from > first ? from : first, to: to < last ? to : last };
+}
+
+/// Where one can go from a stretch of the history: `choices` of how much to show, { name, unit, from,
+/// to, on }, and the stretches of the same length `before` and `after` it, null at an end.
+/// `near`: the day last looked at. A shorter stretch is the one around it, else the newest.
+export function spans(first, last, from, to, near) {
+  const inside = (day) => (day < first ? first : day > last ? last : day);
+  const around = inside(near && near >= from && near <= to ? near : to);
+  const whole = (range) => range.from === first && range.to === last;
+  const same = (range) => range.from === from && range.to === to;
+  const choices = [{ name: "Everything", unit: null, from: first, to: last }];
+  for (const [unit, name] of Object.entries(SPANS)) {
+    const range = spanOf(around, unit, first, last);
+    if (!whole(range)) choices.push({ name, unit, ...range });
+  }
+  const on = choices.find(same);
+  for (const choice of choices) choice.on = choice === on;
+  const length = dayCount(from, to);
+  const next = (day, start, end) => (day < first || day > last ? null
+    : on?.unit ? spanOf(day, on.unit, first, last)
+      : { from: inside(start), to: inside(end) });
+  // From dates beyond an end the step leads to that end.
+  const earlier = from > last ? last : addDays(from, -1);
+  const later = to < first ? first : addDays(to, 1);
+  return { choices, before: next(earlier, addDays(earlier, 1 - length), earlier), after: next(later, later, addDays(later, length - 1)) };
+}
+
+/// Steps for colouring by amount:/// Steps for colouring by amount: half of what is there is in the lowest, the top 3 % in the
 /// highest. `of` gives 0 for nothing, then 1 up to the number of cuts.
 export function levels(values) {
   const sorted = values.filter((value) => value > 0).sort((a, b) => a - b);

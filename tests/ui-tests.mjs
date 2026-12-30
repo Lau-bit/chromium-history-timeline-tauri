@@ -212,12 +212,17 @@ await test('dates without any visits give an empty page, not a crash', async () 
     const sites = { sub: __t.q('.sites-coverage header p').textContent, rows: __t.all('.site-row').length };
     await __t.tab('timeline');
     const empty = {};
-    for (const m of ['all','year','2d','list']) { await __t.mode(m, 400); empty[m] = __t.q('#view h2').textContent; }
+    for (const m of ['year','2d','list']) { await __t.mode(m, 400); empty[m] = __t.q('#view h2').textContent; }
+    // All has dates of its own and a way back from there.
+    await __t.mode('all'); const own = __t.all('.long-chart rect.cell').length;
+    await __t.dates('2099', '2099'); const all = { own, note: __t.q('.long-view > p').textContent, title: __t.q('.long-when h2').textContent };
+    await __t.click('.long-when button', 1200); all.back = __t.all('.long-chart rect.cell').length; await __t.click('[data-range-all]');
     await __t.tab('sites'); await __t.click('#site-reset', 1600);
-    return { ...sites, empty };
+    return { ...sites, empty, all };
   `);
   assert(/No visits in this window/.test(r.sub) && r.rows === 0, `${r.rows} rows in 2099: ${r.sub}`);
   assert(Object.values(r.empty).every((t) => t === 'No visits on these dates'), JSON.stringify(r.empty));
+  assert(r.all.own > 0 && r.all.note === 'No visits on these dates.' && r.all.title.includes('2099') && r.all.back > 0, JSON.stringify(r.all));
   return r.sub;
 });
 
@@ -390,11 +395,93 @@ await test('a click in a long view goes into that stretch', async () => {
   return `${r.got.join(' to ')}, ${r.cards} day cards`;
 });
 
+await test('every item sits whole in a cell of its own', async () => {
+  // The user, 2026-12-30: "Items don't seem to be in cells fully". Lines ran through weeks and the end weeks were cut.
+  const r = await ev(`
+    await __t.mode('all');
+    const n = (e, a) => Number(e.getAttribute(a)), svg = __t.q('.long-chart svg[role=img]');
+    const cells = [...svg.querySelectorAll('rect.cell, rect.total')].map(e => ({ x: n(e,'x'), y: n(e,'y'), r: n(e,'x') + n(e,'width'), b: n(e,'y') + n(e,'height') }));
+    const lines = [...svg.querySelectorAll('.axis line'), ...__t.all('svg.era-layer .era-change')].map(e => ({ x: n(e,'x1'), r: n(e,'x2'), y: n(e,'y1'), b: n(e,'y2') }));
+    const cut = lines.filter(l => cells.some(c => l.x === l.r ? l.x > c.x + 0.3 && l.x < c.r - 0.3 && l.y < c.b && l.b > c.y : l.y > c.y + 0.3 && l.y < c.b - 0.3 && l.x < c.r && l.r > c.x)).length;
+    const widths = cells.map(c => Math.round((c.r - c.x) * devicePixelRatio));
+    return { cells: cells.length, lines: lines.length, cut, narrow: Math.min(...widths), wide: Math.max(...widths) };
+  `);
+  assert(r.cells > 0 && r.cut === 0, `${r.cut} of ${r.lines} lines run through an item`);
+  assert(r.wide - r.narrow <= 1, `cells are ${r.narrow} to ${r.wide} pixels wide`);
+  return `${r.cells} items, ${r.lines} lines, ${r.narrow} to ${r.wide} pixels wide`;
+});
+
+await test('All goes into any stretch of time and stays, the other tabs keep theirs', async () => {
+  // The user, 2026-12-30: "the view should change within that tab while keeping the other tabs for their own purposes".
+  const r = await ev(`
+    await __t.mode('month'); const cards = __t.all('.period-card').length;
+    await __t.mode('all'); const out = { steps: [] };
+    const now = () => ({ title: __t.q('.long-when h2').textContent, mode: __t.q('[data-timeline-mode].active').textContent, on: __t.q('.long-spans .active')?.textContent,
+      columns: __t.all('.long-chart .between').length + 1, visits: __t.num(__t.q('.long-view header p').textContent.match(/([\\d,]+) visits?/)[1]), said: __t.q('#said-dates').textContent });
+    const press = async (what) => { await __t.click(what, 1200); out.steps.push(now()); };
+    const length = (name) => '.long-spans button:nth-child(' + (1 + __t.all('.long-spans button').findIndex(b => b.textContent === name)) + ')';
+    const cell = async (e) => { const b = e.getBoundingClientRect(), at = { clientX: b.left + b.width / 2, clientY: b.top + b.height / 2, bubbles: true };
+      __t.q('.long-chart').dispatchEvent(new MouseEvent('click', at)); await __t.wait(1200); };
+    out.steps.push(now());
+    // A week of the first site by a click on its cell, then out to its month and in again.
+    await cell(__t.all('.long-chart rect.cell')[20]); out.steps.push(now());
+    await press(length('1 month')); await press(length('1 week')); await press('.long-when button:nth-child(1)');
+    await press(length('1 day'));
+    const busy = __t.all('.long-chart rect.cell')[0]; await cell(busy);
+    out.pages = __t.all('.long-pages .visit').length; out.head = __t.q('.long-pages header')?.textContent;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); out.closed = !__t.q('.long-pages');
+    await __t.mode('month'); out.cards = [cards, __t.all('.period-card').length];
+    await __t.mode('all'); out.kept = now(); await press(length('Everything'));
+    return out;
+  `);
+  const [all, week, month, again, before, day, back] = r.steps;
+  assert(r.steps.concat(r.kept).every((step) => step.mode === 'All'), `left the All tab: ${JSON.stringify(r)}`);
+  assert(week.on === '1 week' && week.columns === 168, `a week by the hour: ${JSON.stringify(week)}`);
+  assert(month.on === '1 month' && month.columns >= 28 && month.columns <= 31, `a month by the day: ${JSON.stringify(month)}`);
+  assert(again.title === week.title && again.visits === week.visits, `in again: ${again.title}, not ${week.title}`);
+  assert(before.on === '1 week' && before.title !== week.title, JSON.stringify(before));
+  assert(day.on === '1 day' && day.columns === 24 && r.pages > 0 && r.closed, JSON.stringify([day, r.pages, r.head]));
+  assert(r.cards[0] === r.cards[1] && r.kept.title === day.title, `Month went from ${r.cards}, All to ${r.kept.title}`);
+  assert(back.title === all.title && back.visits === all.visits, JSON.stringify(back));
+  assert(week.said.includes(week.title) && before.visits >= day.visits, JSON.stringify([week.said, before.visits, day.visits]));
+  return `${week.title}, ${month.title}, ${before.title}, ${day.title}: ${r.pages} pages in ${r.head}`;
+});
+
+await test('the bars are folded away behind the line', async () => {
+  const r = await ev(`
+    const seen = () => __t.q('.toolbar').checkVisibility(), out = [seen()];
+    __t.q('#said').click(); out.push(seen());
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); out.push(seen());
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true })); out.push(seen(), document.activeElement.id);
+    __t.q('#view').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); out.push(seen());
+    return out;
+  `);
+  assert(String(r) === 'false,true,false,true,search,false', String(r));
+  return 'click and Ctrl+F open them, Esc and a click on the history fold them';
+});
+
+await test('the dates are one click away in every mode that has them', async () => {
+  // The user, 2026-12-30: "Date range: there's something missing in the UI, can't access".
+  const r = await ev(`
+    const row = () => __t.q('#range').checkVisibility(), button = __t.q('#said-dates'), top = () => Math.round(__t.q('#view').getBoundingClientRect().top), out = {};
+    if (!row()) button.click();
+    for (const m of ['all','year','month','week','day','2d','list']) { await __t.mode(m, 500); out[m] = row() && button.checkVisibility() && button.textContent.includes('visit'); }
+    const open = top(); __t.q('#said').click(); const under = top(); __t.q('#view').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    out.stays = row(); button.click(); out.folded = !row(); out.kept = localStorage.getItem('dates-row'); out.pushed = open > top(); out.calm = open === under;
+    __t.q('#said').click(); out.inAllBars = row(); out.close = Math.abs(__t.q('.toolbar').getBoundingClientRect().top - __t.q('.top-line').getBoundingClientRect().bottom) < 2; document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    button.click(); await __t.tab('sites'); out.sites = row(); await __t.tab('sources'); out.sources = !row() && !button.checkVisibility();
+    await __t.tab('timeline'); await __t.mode('all'); return out;
+  `);
+  const { kept, ...all } = r;
+  assert(kept === 'folded' && Object.values(all).every(Boolean), JSON.stringify(r));
+  return 'open, fold and remember; under all bars the history stays where it was';
+});
+
 await test('the main browser of each era is on the axis, the strip and the cards', async () => {
   const r = await ev(`
     await __t.mode('all'); const names = () => __t.all('.era-layer text').map(t => t.textContent);
     const all = names(), strip = __t.all('.strip-era').length;
-    const box = __t.q('.long-chart svg:not(.era-layer)').getBoundingClientRect();
+    const logos = __t.all('.era-layer image').length, lines = __t.all('.era-line').length, marks = __t.all('.long-head .era-change').length;
     const second = __t.all('.era-layer text')[1].getBoundingClientRect();
     const at = { clientX: second.left + 4, clientY: second.top + 6, bubbles: true };
     __t.q('.long-chart').dispatchEvent(new PointerEvent('pointermove', at));
@@ -405,9 +492,11 @@ await test('the main browser of each era is on the axis, the strip and the cards
     __t.q('#search').value = 'youtube'; await __t.click('#run-search'); const searched = names();
     __t.q('#search').value = ''; await __t.click('#run-search'); await __t.click('[data-range-all]');
     await __t.mode('year'); const card = __t.q('.card-eras').textContent;
-    return { all, strip, tip, picked, dates, mode, searched, card };
+    return { all, strip, logos, lines, marks, tip, picked, dates, mode, searched, card };
   `);
   assert(r.all.length >= 2 && r.strip >= r.all.length, JSON.stringify(r));
+  // A line along each era, and at each change a dashed mark with the logo on it.
+  assert(r.lines === r.strip && r.logos === r.strip && r.marks === r.strip - 1, JSON.stringify(r));
   assert(r.tip.startsWith(r.all[1]) && String(r.picked) === r.all[1] && r.mode === 'All', JSON.stringify(r));
   assert(String(r.searched) === String(r.picked), `a search moved the eras: ${r.searched}`);
   assert(r.card.split(' → ').every((name) => r.all.includes(name)), r.card);

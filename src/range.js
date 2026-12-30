@@ -1,5 +1,5 @@
-// The date range: one for the whole app, in a row of its own under the tabs. The dates are
-// always written out in full; what stands beside them is one of LOOKS (an ABC test).
+// The date range, in a row of its own that the dates in the top line open and fold (bars.js). The
+// dates are always written out in full; what stands beside them is one of LOOKS (an ABC test).
 import { addDays, buckets, dayCount, escapeHtml, formatCount, formatRange, monthName, parseDay, periodOf, periodRange, plural, unitFor } from "./history.js";
 import { eraStrip } from "./eras.js";
 
@@ -7,7 +7,7 @@ export const LOOKS = [
   { id: "strip", name: "Strip of the whole history", what: "Every day as a bar. Drag over it to pick a stretch, drag the ends to adjust." },
   { id: "presets", name: "Quick buttons", what: "Last 7, 30, 90 days, a year, and a button for each year." },
   { id: "months", name: "Months of a year", what: "Pick a year, then a month; drag over several months." },
-  { id: "now", name: "As it was", what: "Two small date boxes in the top row.", now: true },
+  { id: "now", name: "As it was", what: "Two small date boxes and nothing else.", now: true },
 ];
 
 const FIELD_HINT = "A day (2026-07-01 or 1.7.2026), a month (2026-07) or a year (2026). Empty: no limit.";
@@ -35,10 +35,10 @@ document.addEventListener("change", (event) => {
   field.dispatchEvent(new Event("change", { bubbles: true }));
 });
 
-/// `row` is the row under the tabs, `corner` the old place in the top row.
 /// `read()` gives { overview, eras, from, to }: the whole history under the current filters, and
-/// the range, "" for an open end. `pick(from, to)` puts a range in use.
-export function createRange({ row, corner, read, pick }) {
+/// the range, "" for an open end. `pick(from, to)` puts a range in use, `dragging(from, to)` only
+/// says what it would be.
+export function createRange({ row, read, pick, dragging }) {
   let look = LOOKS[0].id;
   let year = null; // shown in "Months of a year"
   let drag = null;
@@ -67,16 +67,13 @@ export function createRange({ row, corner, read, pick }) {
 
   function draw() {
     const { overview, from, to, first, last, start, end } = ends();
-    corner.hidden = look !== "now";
     row.dataset.look = look;
     if (look === "now") {
-      row.innerHTML = "";
-      corner.innerHTML = `
+      row.innerHTML = `<div class="range-boxes">
         <input id="date-from" type="date" value="${from}" title="Filter visits from this date" />
-        <input id="date-to" type="date" value="${to}" title="Filter visits through this date" />`;
+        <input id="date-to" type="date" value="${to}" title="Filter visits through this date" /></div>`;
       return;
     }
-    corner.innerHTML = "";
     if (!first) {
       row.innerHTML = `<p class="muted">No visits match, so there are no dates to pick from.</p>`;
       return;
@@ -88,16 +85,8 @@ export function createRange({ row, corner, read, pick }) {
         ${dateField("date-to", to, last, "Last day")}
       </div>
       ${look === "strip" ? strip(overview, first, last, start, end) : look === "presets" ? presets(overview, from, to) : months(overview, start, end)}
-      <span class="range-said">${said(overview, start, end)}</span>
       <button type="button" data-range-all ${from || to ? "" : "disabled"} title="Show the whole history again: ${escapeHtml(formatRange(first, last))}">All dates</button>
     `;
-  }
-
-  function said(overview, start, end) {
-    if (start > end) return "nothing in range";
-    let visits = 0;
-    for (const day of overview.days) if (day.day >= start && day.day <= end) visits += day.visits;
-    return `<b>${plural(dayCount(start, end), "day")}</b> ${plural(visits, "visit")}`;
   }
 
   // ---- strip ---------------------------------------------------------------------------
@@ -163,13 +152,14 @@ export function createRange({ row, corner, read, pick }) {
     } else pair = [drag.day, day];
     drag.now = pair.sort();
     row.querySelector(".strip-window").style.cssText = windowStyle(first, last, ...drag.now);
-    row.querySelector(".range-said").innerHTML = said(read().overview, ...drag.now);
+    dragging(...drag.now);
     row.querySelector("#date-from").value = drag.now[0];
     row.querySelector("#date-to").value = drag.now[1];
   });
   const letGo = (event) => {
     const picked = event.type === "pointerup" && drag?.now;
     const cancelled = drag?.now && !picked;
+    if (cancelled) dragging(drag.start, drag.end);
     drag = null;
     if (picked) pick(...picked);
     else if (cancelled) render();
@@ -266,7 +256,6 @@ export function createRange({ row, corner, read, pick }) {
     else render();
   };
   row.addEventListener("change", typed);
-  corner.addEventListener("change", typed);
 
   return {
     render,

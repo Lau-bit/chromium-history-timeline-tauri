@@ -17,8 +17,8 @@ td run chromium-history-timeline-tauri --no-focus-steal
 curl -s http://127.0.0.1:9401/json/list | grep title
 
 # 3. The three live suites.
-CDP_PORT=9401 node tests/ui-tests.mjs        # 32 behavioural assertions
-CDP_PORT=9401 node tests/layout-tests.mjs    # 1120x680, 1280x800, 1920x1080
+CDP_PORT=9401 node tests/ui-tests.mjs        # 36 behavioural assertions
+CDP_PORT=9401 node tests/layout-tests.mjs    # 1120x680, 1280x800, 1440x900, 1920x1080
 node tests/contract-tests.mjs                # app <-> hermes-tools/timeline.mjs
 ```
 
@@ -34,9 +34,9 @@ bogus `co.uk` group) so it stays a decision rather than a surprise, and that
 `read_browse_excludes` parses byte-identically to `readExcludes()` in
 `hermes-tools/lib/browsing.mjs`.
 
-**`ui-tests.mjs`** (32) — Sites filtering/sorting/grouping/limits, the window presets,
+**`ui-tests.mjs`** (36) — Sites filtering/sorting/grouping/limits, the window presets,
 degenerate ranges (reversed, year 2099), that All, Year, Month, Week and Day each add up to every visit in the
-database, that 2D and List page through every day whole, span bars staying inside their tracks, 2D labels not
+database, that 2D and List page through every day whole, that no line of the All view runs through an item, that All goes into a month, a week and a day and stays while the other tabs keep their dates, span bars staying inside their tracks, 2D labels not
 escaping the lane field at all three densities, every timeline mode, every tab, and a full
 **curated-layer round trip**: pin + tag + note a page, confirm it reaches the Saved tab, the
 Sites saved-only filter and the agent manifest, then undo it and confirm the layer is back to

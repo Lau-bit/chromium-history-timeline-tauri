@@ -168,7 +168,8 @@ a {
 
 .workspace {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  position: relative;
+  grid-template-rows: auto auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -209,17 +210,24 @@ a {
 
 .tabs button {
   flex: 0 0 auto;
-  height: 30px;
-  border-color: transparent;
-  background: transparent;
-  color: #b9c9c5;
-  padding: 0 12px;
 }
 
-.tabs button.active {
-  background: #283a36;
-  border-color: #6aa99a;
+/* Words without boxes, the open one bright. */
+:is(.tabs button, .mode-toggle button, .browser-controls > button, .ribbon-panel > summary, .range-row > [data-range-all], .long-when button, .long-spans button) {
+  border-color: transparent;
+  background: none;
+  color: #9da8a6;
+}
+
+:is(.tabs button, .mode-toggle button, .browser-controls > button, .ribbon-panel > summary, .range-row > [data-range-all], .long-when button, .long-spans button):hover:not(:disabled) {
   color: #ffffff;
+}
+
+:is(.tabs button.active, .mode-toggle button.active, .ribbon-panel[open] > summary, .long-spans button.active) {
+  color: #ffffff;
+  font-weight: 600;
+  text-decoration: underline 2px #6aa99a;
+  text-underline-offset: 7px;
 }
 
 .panel {
@@ -291,11 +299,7 @@ a {
 .toolbar {
   display: grid;
   gap: 6px;
-  padding: 8px 10px 7px;
-  border-bottom: 1px solid #252c2d;
-  background:
-    linear-gradient(#161b1c, #121718);
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.02);
+  padding: 8px 10px 2px;
 }
 
 .browser-controls {
@@ -345,10 +349,7 @@ a {
   align-items: center;
   min-height: 30px;
   padding: 0 12px;
-  border: 1px solid #3d4647;
   border-radius: 6px;
-  background: #192021;
-  color: #dbe8e5;
   cursor: pointer;
   list-style: none;
   white-space: nowrap;
@@ -356,12 +357,6 @@ a {
 
 .ribbon-panel > summary::-webkit-details-marker {
   display: none;
-}
-
-.ribbon-panel[open] > summary {
-  background: #283a36;
-  border-color: #6aa99a;
-  color: #ffffff;
 }
 
 .ribbon-panel-body {
@@ -421,8 +416,9 @@ a {
 
 .searchbox input {
   padding-left: 34px;
+  border-color: transparent;
   border-radius: 999px;
-  background: #101516;
+  background: #191e20;
 }
 
 .check {
@@ -438,28 +434,13 @@ a {
 }
 
 .mode-toggle {
-  display: grid;
-  grid-template-columns: repeat(7, auto);
-  border: 1px solid #3d4647;
-  border-radius: 7px;
-  overflow: hidden;
+  display: flex;
+  flex: none;
 }
 
 .mode-toggle button {
   min-height: 30px;
   padding: 0 9px;
-  border: 0;
-  border-radius: 0;
-  background: #15191b;
-}
-
-.mode-toggle button + button {
-  border-left: 1px solid #3d4647;
-}
-
-.mode-toggle button.active {
-  background: #283a36;
-  color: #bff1e5;
 }
 
 .view {
@@ -470,13 +451,85 @@ a {
   padding: 10px;
 }
 
-.status {
-  grid-row: 4;
-  min-height: 32px;
-  border-top: 1px solid #252c2d;
-  color: #aab3b1;
-  padding: 7px 14px;
+/* One thin line says what is shown, in two buttons that open the bars and the dates (bars.js). */
+.top-line {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 3px 10px 0;
+}
+
+.said {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  border-color: transparent;
+  background: none;
+  color: #c6d0ce;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+#said-dates::before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='%2393e0ce' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2v4M16 2v4M3 10h18'/%3E%3Crect x='3' y='4' width='18' height='18' rx='2'/%3E%3C/svg%3E");
+}
+
+.said b {
+  color: #ffffff;
+}
+
+/* An arrow that is there to be seen: down for more, up to fold. */
+.said::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin: -4px 2px 0 -2px;
+  border: solid #93e0ce;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.said[aria-expanded="true"]::after {
+  margin-top: 4px;
+  transform: rotate(225deg);
+}
+
+.status {
+  flex: 1;
+  min-width: 0;
+  margin: 0 12px;
+  overflow: hidden;
+  color: #8e9997;
+  font-size: 12px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The row of dates alone is part of the page. All bars lie over the history. */
+.bars {
+  grid-row: 2;
+  min-width: 0;
+}
+
+.bars:not([data-all]) .toolbar,
+.bars:not([data-all], [data-dates]) .range-row {
+  display: none;
+}
+
+.bars[data-all] {
+  position: absolute;
+  /* From the end of the line on top: its grid row is what it is placed in. */
+  inset: 0 0 auto;
+  z-index: 11;
+  border-bottom: 1px solid #3d4647;
+  background: #101214;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
 }
 
 .empty {
@@ -963,7 +1016,7 @@ a {
 
 .weekday-bars {
   display: grid;
-  grid-template-columns: repeat(var(--bars, 7), 1fr);
+  grid-template-columns: repeat(var(--bars, 7), minmax(0, 1fr));
   align-items: end;
   gap: 6px;
   min-height: 132px;
@@ -1372,6 +1425,8 @@ blockquote {
 
 .sites-actions {
   display: flex;
+  /* Three buttons are wider than one column. */
+  grid-column: span 2;
   gap: 6px;
 }
 
@@ -1892,8 +1947,6 @@ pre {
   gap: 10px;
   min-width: 0;
   padding: 7px 10px;
-  border-bottom: 1px solid #252c2d;
-  background: #121718;
 }
 
 .range-row:empty {
@@ -1904,9 +1957,9 @@ pre {
   margin: 0;
 }
 
-.range-corner {
+.range-boxes {
   display: grid;
-  grid-template-columns: 116px 116px;
+  grid-template-columns: 164px 164px;
   gap: 6px;
 }
 
@@ -1957,19 +2010,6 @@ pre {
   inset: 0;
   visibility: hidden;
   pointer-events: none;
-}
-
-.range-said {
-  flex: none;
-  min-width: 160px;
-  color: #aeb8b6;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-
-.range-said b {
-  color: #f1f0ec;
 }
 
 .range-row > [data-range-all] {
@@ -2122,13 +2162,87 @@ pre {
 }
 
 .long-view p {
-  margin: 3px 0 0;
+  margin: 0;
   color: #aeb8b6;
   font-size: 13px;
 }
 
+/* The steps and the lengths stay where they are while the dates beside them change. */
+.long-when,
+.long-what,
+.long-spans {
+  display: flex;
+  align-items: center;
+}
+
+.long-when button {
+  width: 28px;
+  padding: 0 0 3px;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.long-when button:disabled {
+  color: #3f4b4a;
+}
+
+.long-when h2 {
+  margin-left: 6px;
+}
+
+.long-what {
+  flex-wrap: wrap;
+  gap: 0 16px;
+}
+
+.long-spans button {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 13px;
+}
+
+/* The pages of one hour, over the lower rows until closed. */
+.long-pages {
+  position: sticky;
+  bottom: -10px;
+  z-index: 3;
+  max-height: 45vh;
+  margin: 0 -12px -12px;
+  padding: 0 12px 10px;
+  overflow: auto;
+  border-top: 1px solid #3d4647;
+  border-radius: 0 0 8px 8px;
+  background: #151b1c;
+  box-shadow: 0 -14px 30px rgba(0, 0, 0, 0.45);
+}
+
+.long-pages > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+  background: inherit;
+  color: #aeb8b6;
+  font-size: 13px;
+}
+
+.long-pages > header strong {
+  color: #ffffff;
+}
+
+.long-pages > header button {
+  margin-left: auto;
+  border-color: transparent;
+  background: none;
+  font-size: 18px;
+}
+
 .long-chart {
   position: relative;
+  user-select: none;
 }
 
 .long-chart svg {
@@ -2136,8 +2250,18 @@ pre {
   display: block;
 }
 
-/* Behind the chart and on the same coordinates; the row of names is above it. */
-.long-chart .era-layer {
+/* The browsers and the months. It lies on the empty top of the chart and can stay in view. */
+.long-head {
+  position: sticky;
+  /* Against the edge: it would stop at the padding of .view. */
+  top: -10px;
+  z-index: 2;
+  margin-bottom: -18px;
+  background: #101516;
+}
+
+/* Behind the chart and on the same coordinates. */
+.long-chart svg.era-layer {
   position: absolute;
   width: 100%;
   height: 100%;
@@ -2145,18 +2269,19 @@ pre {
   pointer-events: none;
 }
 
+/* Over the empty cells. The marks run between cells, so they cover nothing. 25: ERA_ROOM. */
+.long-head ~ svg.era-layer {
+  top: 25px;
+  z-index: 1;
+}
+
 .long-chart .era-layer text {
-  fill: #aeb8b6;
-  font-size: 12px;
+  fill: #f1f0ec;
+  font-size: 13px;
 }
 
 .era-line {
   opacity: 0.85;
-}
-
-.long-chart .era-layer text.bright {
-  fill: #f1f0ec;
-  font-size: 13px;
 }
 
 .era-change {
@@ -2170,7 +2295,7 @@ pre {
   pointer-events: none;
 }
 
-[data-eras~="line"] .strip-era::after {
+.strip-era::after {
   content: "";
   position: absolute;
   inset: auto 0 -4px;
@@ -2179,7 +2304,7 @@ pre {
   opacity: 0.75;
 }
 
-[data-eras~="marks"] .strip-era:not(:first-of-type) {
+.strip-era:not(:first-of-type) {
   border-left: 1px dashed #8b9694;
 }
 
@@ -2190,10 +2315,6 @@ pre {
   margin-right: 6px;
   border-radius: 50%;
   background: var(--era);
-}
-
-:root:not([data-eras~="line"]) .card-eras i {
-  display: none;
 }
 
 .card-eras img {
@@ -2215,18 +2336,22 @@ pre {
   font-variant-numeric: tabular-nums;
 }
 
-.long-chart text.year {
-  font-size: 17px;
-  font-weight: 700;
+.long-chart .axis line {
+  stroke: #46585a;
 }
 
-.long-chart .axis line,
-.long-chart .grid line {
-  stroke: #232b2c;
+.long-chart .empties rect {
+  fill: #161c1d;
 }
 
-.long-chart .track {
-  stroke: #1b2223;
+.long-chart .empties .between {
+  fill: #101516;
+}
+
+/* On whole screen pixels, or an edge is half lit. */
+.long-chart line,
+.long-chart rect:not([rx]) {
+  shape-rendering: crispEdges;
 }
 
 .long-chart .total {
@@ -2254,50 +2379,27 @@ pre {
   gap: 5px;
 }
 
-.long-legend i,
-#tip i {
+.long-legend i {
   display: inline-block;
   width: 11px;
   height: 11px;
   border-radius: 2px;
 }
 
-.long-months {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 8px;
-}
-
-.long-months button {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  align-content: start;
-  gap: 5px 8px;
-  padding: 8px 10px;
-  text-align: left;
-}
-
-.long-months ul,
 #tip ul {
-  margin: 0;
+  margin: 4px 0 0;
   padding: 0;
   list-style: none;
   color: #b9c1bf;
   font-size: 12px;
 }
 
-.long-months ul {
-  grid-column: 1 / -1;
-}
-
-.long-months li,
 #tip li {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.long-months li b,
 #tip li b {
   display: inline-block;
   min-width: 34px;
@@ -2326,6 +2428,3 @@ pre {
   font-size: 14px;
 }
 
-#tip ul {
-  margin-top: 4px;
-}

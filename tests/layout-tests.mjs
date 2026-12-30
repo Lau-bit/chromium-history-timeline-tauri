@@ -22,7 +22,8 @@ const report = (name, ok, detail) => {
   console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
 };
 
-const SIZES = [[1120, 680], [1280, 800], [1920, 1080]];
+// 1440x900 is the size the window opens in. SIZES=1120x680,1280x800 runs only those, to split a run.
+const SIZES = (process.env.SIZES || '1120x680,1280x800,1440x900,1920x1080').split(',').map((size) => size.split('x').map(Number));
 const TABS = ['timeline all', 'timeline year', 'timeline month', 'timeline 2d', 'saved', 'sites', 'sources', 'agent', 'interface'];
 
 for (const [width, height] of SIZES) {

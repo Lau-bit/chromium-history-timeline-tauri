@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
-import { CATEGORIES, eras, escapeHtml, formatCount, formatRange, pageEnd, pageStart, periodRange, periodTitle, periods, plural, ranked } from "./history.js";
-import { LOOKS as LONG_LOOKS, renderLong, siteColours } from "./longview.js";
+import { CATEGORIES, dayCount, eras, escapeHtml, formatCount, formatRange, pageEnd, pageStart, periodRange, periodTitle, periods, plural, ranked, visitsBetween } from "./history.js";
+import { renderLong } from "./longview.js";
 import { createRange } from "./range.js";
-import { eraNames, useLook as useEraLook } from "./eras.js";
+import { eraNames } from "./eras.js";
+import { createBars } from "./bars.js";
 import { startAbcTests } from "./looks-abc.js";
 
 const app = document.querySelector("#app");
@@ -12,6 +13,9 @@ const PERIOD_PAGE = { day: 14, week: 12, month: 12, year: 12 };
 // Where a click on a period leads: into it, one step finer.
 const FINER = { year: "month", month: "day", week: "day", day: "2d" };
 const MODE_KEY = "timeline-mode";
+const VISITS_AT_ONCE = 20000;
+// All shows this many days by the hour, more by the day.
+const HOURLY_DAYS = 7;
 
 const state = {
   tab: "timeline",
@@ -20,12 +24,16 @@ const state = {
   profiles: [],
   sources: [],
   history: null, // the overview of every visit the filters let through
-  overview: null, // the same within the date range
+  overview: null, // the same within the dates of the open tab
+  overviewFor: "",
+  // The All view goes into any stretch of time without taking the other tabs along: its dates are
+  // its own, "" for an open end. `near` is the day last looked at, `visits` the single ones of a few
+  // days, `listed` the hour whose pages are shown.
+  all: { from: "", to: "", near: "", visits: null, listed: null },
   eras: [], // the main browser of each time, whatever is searched for
   visits: [], // the days on the open 2D or List page
   visitsFor: "",
   favicons: new Map(),
-  longLook: LONG_LOOKS[0].id,
   selectedPageId: null,
   detail: null,
   saved: [],
@@ -55,125 +63,130 @@ const state = {
 
 app.innerHTML = `
   <main class="workspace">
-    <header class="toolbar">
-      <div class="browser-controls">
-        <div class="toolbar-brand">
-          <div class="mark">HT</div>
-          <strong>History</strong>
-        </div>
-        <div class="searchbox">
-          <input id="search" placeholder="Search title, URL, domain, date..." />
-        </div>
-        <div id="range-corner" class="range-corner" hidden></div>
-        <label class="check" title="Show only pages you intentionally saved: pinned pages, tagged pages, or pages with notes."><input id="saved-only" type="checkbox" /> saved</label>
-        <div class="mode-toggle" aria-label="Timeline mode">
-          <button data-timeline-mode="all" title="The whole date range in one picture">All</button>
-          <button data-timeline-mode="year" title="A summary card per year">Year</button>
-          <button data-timeline-mode="month" title="A summary card per month">Month</button>
-          <button data-timeline-mode="week" title="A summary card per week">Week</button>
-          <button data-timeline-mode="day" title="A summary card per day">Day</button>
-          <button data-timeline-mode="2d" title="Every visit as a dot, one 00-24 scale per day">2D</button>
-          <button data-timeline-mode="list" title="Chronological visit list grouped by day and session">List</button>
-        </div>
-        <button id="run-search" title="Run the current search and date filters">Search</button>
-        <button id="refresh" title="Fetch what is new in the browsers, up to now">Refresh</button>
+    <div class="top-line">
+      <button type="button" id="said" class="said" aria-expanded="false" aria-controls="bars" title="Sections, search and menus (Ctrl+F: search)"></button>
+      <button type="button" id="said-dates" class="said" aria-expanded="false" aria-controls="range" title="Pick other dates"></button>
+      <div id="status" class="status" role="status"></div>
+      <div class="mode-toggle" aria-label="Timeline mode">
+        <button data-timeline-mode="all" title="The whole date range in one picture">All</button>
+        <button data-timeline-mode="year" title="A summary card per year">Year</button>
+        <button data-timeline-mode="month" title="A summary card per month">Month</button>
+        <button data-timeline-mode="week" title="A summary card per week">Week</button>
+        <button data-timeline-mode="day" title="A summary card per day">Day</button>
+        <button data-timeline-mode="2d" title="Every visit as a dot, one 00-24 scale per day">2D</button>
+        <button data-timeline-mode="list" title="Chronological visit list grouped by day and session">List</button>
       </div>
-      <div class="ribbon-row">
-        <nav class="tabs" aria-label="History browser sections">
-          <button data-tab="timeline" class="active" title="Browse visits over time">Timeline</button>
-          <button data-tab="saved" title="Pages with pins, tags, or notes">Saved Context</button>
-          <button data-tab="sites" title="All domains and subdomains, grouped and sortable">Sites</button>
-          <button data-tab="sources" title="Imported browser profiles and source controls">Sources</button>
-          <button data-tab="agent" title="Reusable local agent permission/request workflow">Agent Requests</button>
-          <button data-tab="interface" title="Local JSON context packet interface">Local Interface</button>
-        </nav>
-        <div class="ribbon-tools">
-          <details class="ribbon-panel">
-            <summary title="Import the history of one browser profile">Import</summary>
-            <div class="ribbon-panel-body">
-              <div class="stack">
-                <button id="detect-profiles" title="Find the browser profiles on this Windows account">Detect browsers</button>
-                <button id="pick-profile" title="Manually choose a Chromium profile folder containing a History file">Select Profile Folder</button>
+    </div>
+    <div id="bars" class="bars">
+      <header class="toolbar">
+        <div class="browser-controls">
+          <div class="toolbar-brand">
+            <div class="mark">HT</div>
+            <strong>History</strong>
+          </div>
+          <div class="searchbox">
+            <input id="search" placeholder="Search title, URL, domain, date..." />
+          </div>
+          <label class="check" title="Show only pages you intentionally saved: pinned pages, tagged pages, or pages with notes."><input id="saved-only" type="checkbox" /> saved</label>
+          <button id="run-search" title="Run the current search and date filters">Search</button>
+          <button id="refresh" title="Fetch what is new in the browsers, up to now">Refresh</button>
+        </div>
+        <div class="ribbon-row">
+          <nav class="tabs" aria-label="History browser sections">
+            <button data-tab="timeline" class="active" title="Browse visits over time">Timeline</button>
+            <button data-tab="saved" title="Pages with pins, tags, or notes">Saved Context</button>
+            <button data-tab="sites" title="All domains and subdomains, grouped and sortable">Sites</button>
+            <button data-tab="sources" title="Imported browser profiles and source controls">Sources</button>
+            <button data-tab="agent" title="Reusable local agent permission/request workflow">Agent Requests</button>
+            <button data-tab="interface" title="Local JSON context packet interface">Local Interface</button>
+          </nav>
+          <div class="ribbon-tools">
+            <details class="ribbon-panel">
+              <summary title="Import the history of one browser profile">Import</summary>
+              <div class="ribbon-panel-body">
+                <div class="stack">
+                  <button id="detect-profiles" title="Find the browser profiles on this Windows account">Detect browsers</button>
+                  <button id="pick-profile" title="Manually choose a Chromium profile folder containing a History file">Select Profile Folder</button>
+                </div>
+                <div id="profile-list" class="profile-list"></div>
               </div>
-              <div id="profile-list" class="profile-list"></div>
-            </div>
-          </details>
-          <details class="ribbon-panel">
-            <summary title="Counts for the local app database">Database</summary>
-            <div class="ribbon-panel-body">
-              <dl id="summary" class="summary"></dl>
-            </div>
-          </details>
-          <details class="ribbon-panel">
-            <summary title="Additional filtering and categorization controls">Filters</summary>
-            <div class="ribbon-panel-body ribbon-form">
-              <label>Browser
-                <select id="filter-browser">
-                  <option value="all">All browsers</option>
-                </select>
-              </label>
-              <label>Category
-                <select id="filter-category">
-                  <option value="all">All categories</option>
-                  <option value="saved">Saved or pinned</option>
-                  <option value="tagged">Tagged</option>
-                  <option value="noted">With notes</option>
-                  <option value="search">Search/content</option>
-                  <option value="media">Media</option>
-                  <option value="dev">Development</option>
-                  <option value="shopping">Shopping/finance</option>
-                </select>
-              </label>
-              <label>Domain type
-                <select id="filter-domain-kind">
-                  <option value="all">All domains</option>
-                  <option value="root">Root domains</option>
-                  <option value="subdomain">Subdomains</option>
-                </select>
-              </label>
-            </div>
-          </details>
-          <details class="ribbon-panel">
-            <summary title="Timeline display and graph behavior settings">Settings</summary>
-            <div class="ribbon-panel-body ribbon-form">
-              <label class="check"><input id="setting-favicons" type="checkbox" checked /> site icons on graph</label>
-              <label class="check"><input id="setting-labels" type="checkbox" /> persistent graph labels</label>
-              <label class="check"><input id="setting-peak-hours" type="checkbox" /> peak hours estimate</label>
-              <label>Peak sensitivity <span id="peak-sensitivity-value">62%</span>
-                <input id="setting-peak-sensitivity" type="range" min="30" max="90" step="2" value="62" />
-              </label>
-              <label class="check"><input id="setting-jitter" type="checkbox" checked /> reduce dot overlap</label>
-              <label>Timeline density
-                <select id="setting-density">
-                  <option value="compact">Compact</option>
-                  <option value="comfortable" selected>Comfortable</option>
-                  <option value="roomy">Roomy</option>
-                </select>
-              </label>
-              <label>2D lanes
-                <select id="setting-lanes">
-                  <option value="5">Top 5 domains</option>
-                  <option value="7" selected>Top 7 domains</option>
-                  <option value="10">Top 10 domains</option>
-                  <option value="14">Top 14 domains</option>
-                </select>
-              </label>
-              <label>Dot color
-                <select id="setting-color">
-                  <option value="domain">By domain</option>
-                  <option value="browser">By browser</option>
-                  <option value="category">By category</option>
-                </select>
-              </label>
-            </div>
-          </details>
+            </details>
+            <details class="ribbon-panel">
+              <summary title="Counts for the local app database">Database</summary>
+              <div class="ribbon-panel-body">
+                <dl id="summary" class="summary"></dl>
+              </div>
+            </details>
+            <details class="ribbon-panel">
+              <summary title="Additional filtering and categorization controls">Filters</summary>
+              <div class="ribbon-panel-body ribbon-form">
+                <label>Browser
+                  <select id="filter-browser">
+                    <option value="all">All browsers</option>
+                  </select>
+                </label>
+                <label>Category
+                  <select id="filter-category">
+                    <option value="all">All categories</option>
+                    <option value="saved">Saved or pinned</option>
+                    <option value="tagged">Tagged</option>
+                    <option value="noted">With notes</option>
+                    <option value="search">Search/content</option>
+                    <option value="media">Media</option>
+                    <option value="dev">Development</option>
+                    <option value="shopping">Shopping/finance</option>
+                  </select>
+                </label>
+                <label>Domain type
+                  <select id="filter-domain-kind">
+                    <option value="all">All domains</option>
+                    <option value="root">Root domains</option>
+                    <option value="subdomain">Subdomains</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+            <details class="ribbon-panel">
+              <summary title="Timeline display and graph behavior settings">Settings</summary>
+              <div class="ribbon-panel-body ribbon-form">
+                <label class="check"><input id="setting-favicons" type="checkbox" checked /> site icons on graph</label>
+                <label class="check"><input id="setting-labels" type="checkbox" /> persistent graph labels</label>
+                <label class="check"><input id="setting-peak-hours" type="checkbox" /> peak hours estimate</label>
+                <label>Peak sensitivity <span id="peak-sensitivity-value">62%</span>
+                  <input id="setting-peak-sensitivity" type="range" min="30" max="90" step="2" value="62" />
+                </label>
+                <label class="check"><input id="setting-jitter" type="checkbox" checked /> reduce dot overlap</label>
+                <label>Timeline density
+                  <select id="setting-density">
+                    <option value="compact">Compact</option>
+                    <option value="comfortable" selected>Comfortable</option>
+                    <option value="roomy">Roomy</option>
+                  </select>
+                </label>
+                <label>2D lanes
+                  <select id="setting-lanes">
+                    <option value="5">Top 5 domains</option>
+                    <option value="7" selected>Top 7 domains</option>
+                    <option value="10">Top 10 domains</option>
+                    <option value="14">Top 14 domains</option>
+                  </select>
+                </label>
+                <label>Dot color
+                  <select id="setting-color">
+                    <option value="domain">By domain</option>
+                    <option value="browser">By browser</option>
+                    <option value="category">By category</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+          </div>
         </div>
-      </div>
-    </header>
+      </header>
 
-    <div id="range" class="range-row"></div>
+      <div id="range" class="range-row"></div>
+    </div>
     <div id="view" class="view"></div>
-    <footer id="status" class="status"></footer>
   </main>
 
   <aside class="detail">
@@ -255,6 +268,7 @@ function renderShell() {
   renderDetail();
   els.range.hidden = !["timeline", "sites"].includes(state.tab);
   range.render();
+  saySummary();
   if (state.tab === "timeline") renderTimeline();
   if (state.tab === "saved") renderSaved();
   if (state.tab === "sites") renderSitesKeepingFocus();
@@ -262,6 +276,13 @@ function renderShell() {
   if (state.tab === "agent") renderAgent();
   if (state.tab === "interface") renderInterface();
   els.status.textContent = state.status;
+}
+
+/// The line on top: the open section and its dates, or the ones being picked.
+function saySummary(picking) {
+  const section = document.querySelector("[data-tab].active")?.textContent ?? "";
+  const { from, to } = picking ?? shownDates();
+  bars.say(section, els.range.hidden || !from ? {} : { from, to, visits: visitsBetween(state.history, from, to) });
 }
 
 function renderFilterOptions() {
@@ -375,12 +396,13 @@ function peakSummary(estimate, totalVisits) {
 
 function renderTimeline() {
   const mode = state.timelineMode;
-  if (!state.overview?.days.length) {
+  // All keeps its steps to other dates on screen, also where there is nothing.
+  if (!state.overview?.days.length && !(mode === "all" && state.history?.days.length)) {
     const outside = state.history?.days.length;
     els.view.innerHTML = `
       <section class="empty">
         <h2>${outside ? "No visits on these dates" : state.summary?.totalVisits ? "No visits match" : "No visits loaded"}</h2>
-        <p>${outside ? "Choose All dates above to see the whole history."
+        <p>${outside ? "Choose All dates in the row of dates on top to see the whole history."
           : state.summary?.totalVisits ? "Nothing in the history fits this search and these filters."
           : "Press Refresh to fetch it from the browsers, or import a profile yourself."}</p>
       </section>
@@ -393,25 +415,52 @@ function renderTimeline() {
   else renderAggregateTimeline(mode);
 }
 
-/// The dates on screen: the range, or where the history itself starts and ends.
+const inAll = () => state.tab === "timeline" && state.timelineMode === "all";
+/// The range of the open tab, "" for an open end. All has its own, the others share one.
+const dates = () => (inAll() ? { from: state.all.from, to: state.all.to } : { from: state.filters.dateFrom, to: state.filters.dateTo });
+
+/// Which dates `state.overview` is for.
+const datesKey = () => `${inAll()} ${dates().from} ${dates().to}`;
+
+/// Where the history itself starts and ends.
+const historyEnds = () => ({ first: state.history?.days[0]?.day, last: state.history?.days.at(-1)?.day });
+
+/// The dates on screen: the range, or the ends of the history.
 function shownDates() {
-  const days = state.history?.days ?? [];
-  return { from: state.filters.dateFrom || days[0]?.day, to: state.filters.dateTo || days.at(-1)?.day };
+  const { from, to } = dates();
+  const { first, last } = historyEnds();
+  return { from: from || first, to: to || last };
 }
 
 function renderAll() {
+  // Other dates are on their way, and the picture of the ones before stays until they are here.
+  if (state.overviewFor !== datesKey()) return;
   renderLong(els.view, {
     overview: state.overview,
+    visits: state.all.visits,
     eras: state.eras,
+    ...historyEnds(),
     ...shownDates(),
-    look: state.longLook,
-    colours: state.colours,
+    near: state.all.near,
+    listed: state.all.listed,
     favicon: (site) => (state.settings.showFavicons ? state.favicons.get(site) : null),
-    // Into a stretch: the days of a week or a month as pictures, a single day visit by visit.
-    open: ({ from, to }) => goTo(from, to, from === to ? "2d" : "day"),
-    openSite,
-    pick: ({ from, to }) => pickRange(from, to)
+    row: visitRow,
+    open: ({ from, to }) => openInAll(from, to),
+    list(hour) {
+      state.all.listed = hour;
+      renderAll();
+    },
+    openSite
   });
+}
+
+/// Another stretch of time in the All view.
+async function openInAll(from, to) {
+  // Out to a month and in again leads to the same week: a day in both stretches is kept.
+  const { near } = state.all;
+  state.all.near = near >= from && near <= to ? near : from;
+  await pickRange(from, to);
+  els.view.scrollTop = 0;
 }
 
 async function goTo(from, to, mode) {
@@ -1520,16 +1569,11 @@ async function loadEras() {
 /// After a new search or filter, or new visits: everything is counted again.
 async function countHistory(keepPage = false) {
   state.history = await invoke("history_overview", { input: question() });
-  // By the whole history without a search, so that a site keeps its colour in every view.
-  if (!state.colours || !state.filters.query) state.colours = siteColours(state.history);
   await loadRange(keepPage);
 }
 
 async function loadRange(keepPage = false) {
-  const { dateFrom, dateTo } = state.filters;
-  state.overview = dateFrom || dateTo
-    ? await invoke("history_overview", { input: question({ dateFrom: dateFrom || null, dateTo: dateTo || null }) })
-    : state.history;
+  state.overviewFor = "";
   if (!keepPage) state.timelinePage = {};
   state.visitsFor = "";
   if (state.tab === "sites") await loadSites();
@@ -1537,29 +1581,54 @@ async function loadRange(keepPage = false) {
 }
 
 async function pickRange(from, to) {
-  Object.assign(state.filters, { dateFrom: from, dateTo: to });
+  if (inAll()) {
+    const { first, last } = historyEnds();
+    // An end that is the end of the history stays open, so new visits come in. A single day stays that day.
+    const [fromStart, toEnd] = [from <= first && to >= first, to >= last && from <= last];
+    Object.assign(state.all, { from: fromStart ? "" : from, to: toEnd && (from !== to || fromStart) ? "" : to, listed: null });
+  } else Object.assign(state.filters, { dateFrom: from, dateTo: to });
   await loadRange();
+}
+
+/// The history within the dates of the open tab, and in All every single visit of a few days,
+/// which it shows by the hour. False if other dates were asked for on the way.
+async function loadDates() {
+  const { from, to } = dates();
+  const wanted = datesKey();
+  if (state.overviewFor === wanted) return true;
+  const range = { dateFrom: from || null, dateTo: to || null };
+  const shown = shownDates();
+  const hourly = inAll() && shown.from <= shown.to && dayCount(shown.from, shown.to) <= HOURLY_DAYS;
+  const [overview, list] = await Promise.all([
+    from || to ? invoke("history_overview", { input: question(range) }) : state.history,
+    hourly ? invoke("search_history", { input: question({ dateFrom: shown.from, dateTo: shown.to, limit: VISITS_AT_ONCE }) }) : null
+  ]);
+  if (datesKey() !== wanted) return false;
+  state.overview = overview;
+  // More than come at once: the days then, rather than hours with holes.
+  if (inAll()) state.all.visits = list && list.visits.length === overview.visits ? list.visits : null;
+  state.overviewFor = wanted;
+  return true;
 }
 
 /// Draw, after fetching the visits of the open page if this mode shows single visits.
 async function showTimeline() {
   const mode = state.timelineMode;
+  if (!(await loadDates())) return;
   if (state.tab === "timeline" && !PERIOD_PAGE[mode] && mode !== "all" && state.overview.days.length) {
     const { items, start, end } = pageOf(mode);
     const [dateFrom, dateTo] = [items[end - 1].day, items[start].day];
     const wanted = `${dateFrom} ${dateTo}`;
     if (state.visitsFor !== wanted) {
-      const { visits } = await invoke("search_history", { input: question({ dateFrom, dateTo, limit: 20000 }) });
+      const { visits } = await invoke("search_history", { input: question({ dateFrom, dateTo, limit: VISITS_AT_ONCE }) });
       // Another page or range was asked for while this one was on its way.
       if (state.timelineMode !== mode || pageOf(mode).start !== start) return;
       state.visits = visits;
       state.visitsFor = wanted;
     }
   }
-  if (state.overview.days.length) {
-    const { from, to } = shownDates();
-    setStatus(`${plural(state.overview.visits, "visit")}, ${formatRange(from, to)}`);
-  } else setStatus("0 visits");
+  // What is shown stands in the line on top; the status is for what is going on.
+  setStatus("");
   renderShell();
 }
 
@@ -1667,6 +1736,15 @@ document.addEventListener("click", async (event) => {
       turnPage(state.timelineMode, button.dataset.timelinePage);
       await showTimeline();
       els.view.scrollTop = 0;
+      return;
+    }
+    if (button.dataset.allFrom !== undefined) {
+      await openInAll(button.dataset.allFrom, button.dataset.allTo);
+      return;
+    }
+    if (button.dataset.allUnlist !== undefined) {
+      state.all.listed = null;
+      renderAll();
       return;
     }
     if (button.dataset.openFrom) {
@@ -1872,6 +1950,12 @@ async function userPickForRequest(id) {
   renderShell();
 }
 
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !state.all.listed) return;
+  state.all.listed = null;
+  if (inAll()) renderAll();
+});
+
 els.search.addEventListener("keydown", (event) => {
   if (event.key === "Enter") runSearch();
 });
@@ -1994,9 +2078,19 @@ document.addEventListener("change", async (event) => {
 
 const range = createRange({
   row: els.range,
-  corner: document.querySelector("#range-corner"),
-  read: () => ({ overview: state.history, eras: state.eras, from: state.filters.dateFrom, to: state.filters.dateTo }),
-  pick: (from, to) => pickRange(from, to).catch((error) => setStatus(String(error)))
+  read: () => ({ overview: state.history, eras: state.eras, ...dates() }),
+  pick: (from, to) => pickRange(from, to).catch((error) => setStatus(String(error))),
+  dragging: (from, to) => saySummary({ from, to })
+});
+
+const bars = createBars({
+  line: document.querySelector(".top-line"),
+  section: document.querySelector("#said"),
+  dates: document.querySelector("#said-dates"),
+  bars: document.querySelector("#bars"),
+  range: els.range,
+  view: els.view,
+  search: els.search
 });
 
 let drawnWidth = 0;
@@ -2004,19 +2098,12 @@ new ResizeObserver(() => {
   const width = els.view.clientWidth;
   if (width === drawnWidth) return;
   drawnWidth = width;
-  if (state.tab === "timeline" && state.timelineMode === "all" && state.overview?.days.length) renderAll();
+  if (inAll() && state.overview) renderTimeline();
 }).observe(els.view);
 
 startAbcTests({
   range,
-  useLong(look) {
-    state.longLook = look;
-    if (state.tab === "timeline" && state.timelineMode === "all" && state.overview) renderTimeline();
-  },
-  useEras(look) {
-    useEraLook(look);
-    if (state.tab === "timeline" && state.overview) renderTimeline();
-  },
+  bars,
   // Brings up what a letter is about while it is pointed at.
   async show(mode) {
     if (state.tab === "timeline" && (!mode || state.timelineMode === mode)) return;

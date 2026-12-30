@@ -1,23 +1,18 @@
-// The All view: the chosen dates in one picture, from days to years. Which picture is one of
-// LOOKS (an ABC test). Pointing at it says what is there, a click goes into that stretch.
-import { addDays, buckets, dayCount, escapeHtml, formatCount, formatRange, levels, monthName, periodOf, periodRange, plural, ranked, unitFor, weekday } from "./history.js";
-import { eraAt, eraLayer, eraRow, room as eraRoom } from "./eras.js";
-
-export const LOOKS = [
-  { id: "sites", name: "Site by site", what: "A row per site: when each one came, stayed and went." },
-  { id: "calendar", name: "Calendar", what: "A square per day, a block per year, and the top sites of every month." },
-  { id: "stack", name: "Stacked bars", what: "A bar per week or day, split between the top sites." },
-  { id: "hours", name: "Hours of the day", what: "Days across, hours down: when you are at the computer." },
-];
+// The All view: any stretch of the history in one picture, a row per site, from a day by the hour
+// to years. Pointing at it says what is there; a click or a drag goes into that stretch, and the
+// view stays.
+import { buckets, columns, dayCount, escapeHtml, formatCount, formatDay, formatRange, hourBuckets, hourOf, levels, plural, ranked, siteOf, spans, ticks, unitFor, weekdayName } from "./history.js";
+import { ERA_ROOM, eraAt, eraParts, eraRow } from "./eras.js";
 
 // One hue, more is lighter: --level-1 … --level-5 in styles.css.
 const level = (step) => `var(--level-${step})`;
-const SERIES = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23"];
-const REST = "#5b6766";
-const UNIT = { day: "a day", week: "a week", month: "a month" };
+const UNIT = { hour: "an hour", day: "a day", week: "a week", month: "a month" };
 // An extension's own pages have its 32-letter id where a site has its name.
 const nameOf = (site) => (/^[a-p]{32}$/.test(site) ? `extension ${site.slice(0, 6)}…` : site);
 const HOUR = (hour) => `${String(hour).padStart(2, "0")}:00`;
+/// "Mon 3 Aug 2026, 14:00–15:00", "Mon 3 Aug 2026" or "3 Aug 2026 → 9 Aug 2026".
+const whenOf = ({ from, to, hour }) => (from !== to ? formatRange(from, to)
+  : `${weekdayName(from)} ${formatDay(from)}${hour === undefined ? "" : `, ${HOUR(hour)}–${HOUR(hour + 1)}`}`);
 
 const tip = document.createElement("div");
 tip.id = "tip";
@@ -32,12 +27,11 @@ function showTip(html, x, y) {
   tip.style.top = `${Math.max(6, Math.min(innerHeight - height - 6, y + 14))}px`;
 }
 
-const topSites = (sum, count) => ranked(sum.sites).slice(0, count)
-  .map(([site, visits]) => `<li><b>${formatCount(visits)}</b> ${escapeHtml(nameOf(site))}</li>`).join("");
-const tipFor = (sum, extra = "") => `
-  <strong>${plural(sum.visits, "visit")}</strong>
-  <span>${formatRange(sum.from, sum.to)}</span>${extra}
-  <ul>${topSites(sum, 5)}</ul>`;
+/// All visits of a column, with its busiest sites.
+const tipFor = (part) => `
+  <strong>${plural(part.visits, "visit")}</strong>
+  <span>${whenOf(part)}</span>
+  <ul>${ranked(part.sites).slice(0, 5).map(([site, visits]) => `<li><b>${formatCount(visits)}</b> ${escapeHtml(nameOf(site))}</li>`).join("")}</ul>`;
 
 /// The scale of colours, with what each step stands for.
 function legend(scale, unit) {
@@ -49,86 +43,208 @@ function legend(scale, unit) {
   return `<div class="long-legend">visits ${unit} ${steps.join("")}</div>`;
 }
 
-/// Months along the top, thinned out until the names fit, with the year where it starts.
-function monthAxis(from, to, xOf, height, top = 12) {
-  const marks = [];
-  for (let day = from; day <= to; day = addDays(periodRange(periodOf(day, "month"), "month").to, 1)) marks.push(day);
-  let last = -Infinity;
-  return marks.map((day, index) => {
-    const x = xOf(day);
-    const line = `<line x1="${x}" x2="${x}" y1="${top + 6}" y2="${height}" />`;
-    const name = index === 0 || day.slice(5, 7) === "01" ? `${monthName(day)} ${day.slice(0, 4)}` : monthName(day);
-    if (x - last < 36 || x > xOf(addDays(to, 1)) - 24 || (index === 0 && marks[1] && xOf(marks[1]) - x < 58)) return line;
-    last = x + (name.length > 3 ? 26 : 0);
-    return `${line}<text x="${x + 3}" y="${top}">${name}</text>`;
-  }).join("");
+/// Where the head ends: the names along the time axis are in it, above the chart's own lines.
+const HEAD = 18;
+/// The names there is room for: months before the Mondays between them.
+function placeNames(marks, xAt, width) {
+  const put = [];
+  const main = marks.filter((mark) => mark.main);
+  for (const mark of [...main, ...marks.filter((mark) => !mark.main)]) {
+    const x = xAt(mark.edge);
+    const end = x + mark.name.length * 6.6 + 10;
+    const crowded = mark === main[0] && main[1] && end > xAt(main[1].edge);
+    if (!crowded && end <= width + 4 && !put.some((other) => x < other.end && end > other.x)) put.push({ ...mark, x, end });
+  }
+  return put;
 }
 
-/// `options`: { overview, eras, from, to, look, colours, favicon(site), open(range), openSite(site), pick(range) }.
-/// `colours` keeps a site in the same colour whatever the dates are.
+/// Screen pixels per pixel. Sizes in the chart are whole ones, or its edges blur.
+const dots = () => window.devicePixelRatio || 1;
+const snap = (size) => Math.round(size * dots()) / dots();
+
+/// The time axis of a chart: its columns, the names above them and what goes behind the cells.
+/// Lines run between cells and never through one.
+function timeAxis(parts, left, right, width) {
+  const axis = columns(parts, left, right, dots());
+  const { boxes, xAt, gap } = axis;
+  const marks = ticks(parts, axis.edgeOf);
+  const names = placeNames(marks, xAt, width);
+  return {
+    ...axis,
+    parts,
+    names,
+    head: names.map(({ x, name }) => `<text x="${x + 3}" y="12">${name}</text>`).join(""),
+    /// `rows` rows of `tall` pixels from `top` down, every cell a faint box.
+    behind(top, rows, tall) {
+      const [first, last] = [boxes[0].x, boxes.at(-1).x + boxes.at(-1).width];
+      const end = top + rows * tall;
+      return `
+        <g class="empties">
+          ${Array.from({ length: rows }, (_, row) => `<rect x="${first}" width="${last - first}" y="${top + row * tall}" height="${tall - gap}" />`).join("")}
+          ${boxes.slice(1).map((box) => `<rect class="between" x="${box.x - gap}" width="${gap}" y="${top}" height="${end - top}" />`).join("")}
+        </g>
+        <g class="axis">${marks.filter((mark) => mark.strong).map(({ edge }) => `<line x1="${xAt(edge)}" x2="${xAt(edge)}" y1="${HEAD}" y2="${end}" />`).join("")}</g>`;
+    },
+    /// The visits of one cell, which they fill.
+    cell: (index, y, tall, step) => (step ? `<rect class="cell" x="${boxes[index].x.toFixed(2)}" width="${boxes[index].width.toFixed(2)}" y="${y.toFixed(2)}" height="${(tall - gap).toFixed(2)}" fill="${level(step)}" />` : ""),
+    box: (index, y, tall) => [boxes[index].x, y, boxes[index].width, tall - gap],
+    /// What a click on a column does: into its dates, or within a day to the pages of the hour.
+    into: ({ from, to, hour, visits }, site = null) => (!visits ? {} : hour !== undefined && parts.length === 24 ? { list: { hour, site } } : { open: { from, to } }),
+  };
+}
+
+/// The buckets of a chart: by the hour where there are single visits, else as fine as it fits.
+function partsFor({ overview, visits, from, to }, room) {
+  if (visits) return { unit: "hour", parts: hourBuckets(visits, from, to) };
+  const unit = unitFor(dayCount(from, to), room);
+  return { unit, parts: buckets(overview, from, to, unit) };
+}
+
+/// The row under the dates: how much to show. Every button carries the dates it opens.
+const goTo = (range, inside, attributes = "") => `<button type="button" data-all-from="${range?.from ?? ""}" data-all-to="${range?.to ?? ""}" ${range ? "" : "disabled"} ${attributes}>${inside}</button>`;
+
+/// The pages behind one hour of a day, of one site or of all.
+function pagesOf({ visits, listed, row }) {
+  const found = listed && visits ? visits.filter((visit) => hourOf(visit) === listed.hour && (!listed.site || siteOf(visit) === listed.site)) : [];
+  return found.length ? `
+    <section class="long-pages">
+      <header><strong>${escapeHtml(listed.site ? nameOf(listed.site) : "All sites")}</strong><span>${HOUR(listed.hour)}–${HOUR(listed.hour + 1)}, ${plural(found.length, "visit")}</span><button type="button" data-all-unlist title="Close" aria-label="Close">×</button></header>
+      <div class="visits">${found.map(row).join("")}</div>
+    </section>` : "";
+}
+
+/// `options`: { overview, visits, eras, first, last, from, to, near, listed,
+/// favicon(site), row(visit), open(range), list({ hour, site }), openSite(site) }.
+///
+/// `first` and `last` are the ends of the history, `from` and `to` what is shown of it, `near` the day
+/// last looked at. `visits` are the single ones, for a few days.
 export function renderLong(view, options) {
-  const { overview, from, to, look } = options;
+  const { overview, from, to } = options;
   const total = buckets(overview, from, to, "year").reduce((sum, part) => {
     for (const [site, visits] of part.sites) sum.sites.set(site, (sum.sites.get(site) ?? 0) + visits);
     return { ...sum, visits: sum.visits + part.visits, days: sum.days + part.activeDays };
   }, { visits: 0, days: 0, sites: new Map() });
   const width = Math.max(600, view.clientWidth - 46);
-  const { note, html, locate, eraRows, after = "" } = { sites, calendar, stack, hours }[look]({ ...options, total, width });
+  const { choices, before, after: later } = spans(options.first, options.last, from, to, options.near);
+  const days = dayCount(from, to);
+  const drawn = total.visits ? sites({ ...options, total, width }) : null;
   view.innerHTML = `
-    <section class="long-view" data-look="${look}">
+    <section class="long-view">
       <header>
         <div>
-          <h2>${formatRange(from, to)}</h2>
-          <p>${plural(dayCount(from, to), "day")}, with browsing on ${formatCount(total.days)} · ${plural(total.visits, "visit")} · ${plural(overview.pages, "page")} · ${plural(total.sites.size, "site")}</p>
+          <div class="long-when">
+            ${goTo(before, "‹", `title="Earlier" aria-label="Earlier"`)}${goTo(later, "›", `title="Later" aria-label="Later"`)}
+            <h2>${whenOf({ from, to })}</h2>
+          </div>
+          <div class="long-what">
+            <nav class="long-spans" aria-label="How much to show">${choices.map((choice) => goTo(choice, choice.name, `class="${choice.on ? "active" : ""}" title="${whenOf(choice)}"`)).join("")}</nav>
+            <p>${days > 1 ? `${plural(days, "day")}, with browsing on ${formatCount(total.days)} · ` : ""}${plural(total.visits, "visit")} · ${plural(overview.pages, "page")} · ${plural(total.sites.size, "site")}</p>
+          </div>
         </div>
-        ${note}
+        ${drawn?.note ?? ""}
       </header>
-      <div class="long-chart" style="padding-top:${eraRows[0].top === 0 ? eraRoom() : 0}px">${eraLayer(options.eras, eraRows)}${html}</div>
-      ${after}
+      ${drawn ? chartOf(drawn, options, width) : `<p class="muted">No visits on these dates.</p>`}
+      ${drawn?.after ?? ""}
+      ${pagesOf(options)}
     </section>
   `;
-  const chart = view.querySelector(".long-chart");
-  const svg = chart.querySelector("svg:not(.era-layer)");
+  if (drawn) listen(view.querySelector(".long-chart"), drawn, options);
+}
+
+function chartOf({ html, eraRow, axis }, options, width) {
+  const { names, marks } = eraParts(options.eras, eraRow);
+  return `
+    <div class="long-chart">
+      <div class="long-head"><svg width="${width}" height="${ERA_ROOM + HEAD}" aria-hidden="true"><g transform="translate(0 ${ERA_ROOM})"><g class="era-layer">${marks}${names}</g><g class="axis">${axis.head}</g></g></svg></div>
+      <svg class="era-layer" aria-hidden="true">${marks}</svg>
+      ${html}
+    </div>`;
+}
+
+/// Pointing, clicking and dragging over a chart.
+function listen(chart, { locate, eraRow, axis }, options) {
+  const svg = chart.querySelector("svg[role=img]");
+  const head = chart.querySelector(".long-head");
   const mark = svg.querySelector(".mark-box");
-  const at = (event) => {
-    const box = svg.getBoundingClientRect();
-    const [x, y] = [event.clientX - box.left, event.clientY - box.top];
-    return eraAt(options.eras, eraRows, x, y) ?? (y < 0 ? null : locate(x, y));
+  const frame = (box) => {
+    mark.setAttribute("visibility", box ? "visible" : "hidden");
+    if (box) ["x", "y", "width", "height"].forEach((name, index) => mark.setAttribute(name, box[index]));
   };
-  chart.addEventListener("pointermove", (event) => {
-    const hit = at(event);
-    chart.style.cursor = hit?.open || hit?.site || hit?.pick ? "pointer" : "";
-    mark.setAttribute("visibility", hit?.box ? "visible" : "hidden");
-    if (!hit) { tip.hidden = true; return; }
-    if (hit.box) ["x", "y", "width", "height"].forEach((name, index) => mark.setAttribute(name, hit.box[index]));
-    showTip(hit.tip, event.clientX, event.clientY);
+  const xOf = (event) => event.clientX - svg.getBoundingClientRect().left;
+  const at = (event) => {
+    const x = xOf(event);
+    // The head can be further down than its place in the chart: it stays while the rows scroll.
+    const above = head.getBoundingClientRect();
+    const y = event.clientY - (event.clientY < above.bottom ? above.top + ERA_ROOM : svg.getBoundingClientRect().top);
+    const era = eraAt(options.eras, eraRow, x, y);
+    if (era) return { open: era.pick, tip: era.tip };
+    if (y < 0) return null;
+    const name = y <= HEAD ? axis.names.find((one) => one.from && x >= one.x && x <= one.end) : null;
+    const hit = name ? { open: { from: name.from, to: name.to }, tip: `<strong>${whenOf(name)}</strong>` } : locate(x, y);
+    if (hit?.open && hit.open.from === options.from && hit.open.to === options.to) delete hit.open;
+    if (hit?.open) hit.tip += `<span>Click: only ${hit.open.from === hit.open.to ? "this day" : "these dates"}.</span>`;
+    if (hit?.list) hit.tip += "<span>Click: the pages.</span>";
+    return hit;
+  };
+
+  // From one column to another: only that stretch.
+  let drag = null;
+  let dragged = false;
+  const canDrag = axis.parts[0].from !== axis.parts.at(-1).from;
+  chart.addEventListener("pointerdown", (event) => {
+    dragged = false;
+    const index = canDrag && !event.button ? axis.find(xOf(event)) : -1;
+    drag = index < 0 ? null : { x: event.clientX, start: index, ends: [index, index] };
   });
-  chart.addEventListener("pointerleave", () => { tip.hidden = true; mark.setAttribute("visibility", "hidden"); });
+  chart.addEventListener("pointermove", (event) => {
+    if (drag) {
+      const x = xOf(event);
+      const last = axis.boxes.length - 1;
+      const index = x <= axis.boxes[0].x ? 0 : x >= axis.boxes[last].x ? last : axis.find(x);
+      if (index !== drag.start && !dragged && Math.abs(event.clientX - drag.x) > 4) {
+        dragged = true;
+        chart.setPointerCapture(event.pointerId);
+      }
+      if (dragged) {
+        const [low, high] = drag.ends = [Math.min(index, drag.start), Math.max(index, drag.start)];
+        const [from, to] = [axis.parts[low].from, axis.parts[high].to];
+        frame([axis.boxes[low].x, HEAD, axis.boxes[high].x + axis.boxes[high].width - axis.boxes[low].x, svg.height.baseVal.value - HEAD - 2]);
+        showTip(`<strong>${whenOf({ from, to })}</strong><span>${plural(dayCount(from, to), "day")}. Let go: only these dates.</span>`, event.clientX, event.clientY);
+        return;
+      }
+    }
+    const hit = at(event);
+    chart.style.cursor = hit?.open || hit?.site || hit?.list ? "pointer" : "";
+    frame(hit?.box);
+    if (hit) showTip(hit.tip, event.clientX, event.clientY);
+    else tip.hidden = true;
+  });
+  const letGo = () => {
+    drag = null;
+    tip.hidden = true;
+    frame(null);
+  };
+  chart.addEventListener("pointerup", () => {
+    const [low, high] = dragged && drag ? drag.ends : [];
+    letGo();
+    if (high !== undefined) options.open({ from: axis.parts[low].from, to: axis.parts[high].to });
+  });
+  chart.addEventListener("pointercancel", letGo);
+  chart.addEventListener("pointerleave", () => { if (!dragged || !drag) letGo(); });
   chart.addEventListener("click", (event) => {
+    // The end of a drag is no click.
+    if (dragged) { dragged = false; return; }
     const hit = at(event);
     if (!hit) return;
     tip.hidden = true;
-    if (hit.pick) options.pick(hit.pick);
-    else if (hit.site) options.openSite(hit.site);
+    if (hit.site) options.openSite(hit.site);
     else if (hit.open) options.open(hit.open);
+    else if (hit.list) options.list(hit.list);
   });
 }
 
 const svgOf = (width, height, inside, label) =>
   `<svg width="${width}" height="${height}" role="img" aria-label="${escapeHtml(label)}">${inside}<rect class="mark-box" visibility="hidden" /></svg>`;
-
-/// Columns of time between `left` and `right`, one per bucket, as wide as the days in it.
-function columns(from, to, parts, left, right) {
-  const perDay = (right - left) / dayCount(from, to);
-  const xOf = (day) => left + (dayCount(from, day) - 1) * perDay;
-  const gap = perDay * dayCount(parts[0].from, parts[0].to) > 6 ? 1 : 0.4;
-  const boxes = parts.map((part) => {
-    const x = xOf(part.from);
-    return { x, width: Math.max(1, dayCount(part.from, part.to) * perDay - gap) };
-  });
-  const find = (x) => (x < left || x > right ? -1 : boxes.findLastIndex((box) => box.x <= x));
-  return { xOf, boxes, find };
-}
 
 /// The bars above the rows: all visits of each column.
 function totals(parts, boxes, top, height) {
@@ -140,208 +256,48 @@ function totals(parts, boxes, top, height) {
     }).join("");
 }
 
-// ---- A: a row per site -----------------------------------------------------------------
-function sites({ overview, from, to, total, width, favicon }) {
-  const LEFT = 206, RIGHT = width - 62, TOP = 88, ROW = 22;
-  const unit = unitFor(dayCount(from, to), RIGHT - LEFT);
-  const parts = buckets(overview, from, to, unit);
+function sites({ overview, visits, from, to, total, width, favicon }) {
+  const LEFT = 206, RIGHT = width - 62, TOP = snap(88), ROW = snap(23);
+  const { unit, parts } = partsFor({ overview, visits, from, to }, RIGHT - LEFT);
   const rows = ranked(total.sites).slice(0, 40);
   const scale = levels(rows.flatMap(([site]) => parts.map((part) => part.sites.get(site) ?? 0)));
-  const { xOf, boxes, find } = columns(from, to, parts, LEFT, RIGHT);
+  const axis = timeAxis(parts, LEFT, RIGHT, width);
   const height = TOP + rows.length * ROW + 4;
   const html = svgOf(width, height, `
-    <g class="axis">${monthAxis(from, to, xOf, height)}</g>
-    ${totals(parts, boxes, 24, 52)}
-    ${rows.map(([site, visits], row) => {
+    ${axis.behind(TOP, rows.length, ROW)}
+    ${totals(parts, axis.boxes, 24, 52)}
+    ${rows.map(([site, count], row) => {
       const y = TOP + row * ROW;
       const icon = favicon(site);
       const name = nameOf(site).length > 25 ? `${site.slice(0, 24)}…` : nameOf(site);
       return `
-        ${icon ? `<image href="${icon}" x="4" y="${y + 3}" width="15" height="15" />` : ""}
-        <text class="name" x="26" y="${y + 15}">${escapeHtml(name)}</text>
-        <line class="track" x1="${LEFT}" x2="${RIGHT}" y1="${y + ROW / 2}" y2="${y + ROW / 2}" />
-        ${parts.map((part, index) => {
-          const step = scale.of(part.sites.get(site) ?? 0);
-          return step ? `<rect x="${boxes[index].x.toFixed(1)}" y="${y + 2}" width="${boxes[index].width.toFixed(1)}" height="${ROW - 4}" fill="${level(step)}" />` : "";
-        }).join("")}
-        <text class="figure" x="${width - 4}" y="${y + 15}" text-anchor="end">${formatCount(visits)}</text>`;
+        ${icon ? `<image href="${icon}" x="4" y="${y + 4}" width="15" height="15" />` : ""}
+        <text class="name" x="26" y="${y + 16}">${escapeHtml(name)}</text>
+        ${parts.map((part, index) => axis.cell(index, y, ROW, scale.of(part.sites.get(site) ?? 0))).join("")}
+        <text class="figure" x="${width - 4}" y="${y + 16}" text-anchor="end">${formatCount(count)}</text>`;
     }).join("")}`, `Visits to the ${rows.length} most visited sites over time`);
   const more = total.sites.size - rows.length;
   return {
     html,
+    axis,
     note: legend(scale, UNIT[unit]),
-    eraRows: eraRow(from, to, xOf, height, width),
+    eraRow: eraRow(from, to, axis.xOf, height, width),
     after: more > 0 ? `<p class="muted">The ${rows.length} most visited of ${plural(total.sites.size, "site")}. All of them are in the Sites tab.</p>` : "",
     locate(x, y) {
       const row = Math.floor((y - TOP) / ROW);
       const entry = y >= TOP ? rows[row] : null;
       if (entry && x < LEFT) return { site: entry[0], box: [0, TOP + row * ROW, LEFT - 6, ROW], tip: `<strong>${escapeHtml(nameOf(entry[0]))}</strong><span>${plural(entry[1], "visit")}. Click: this site in the Sites tab.</span>` };
-      const index = find(x);
+      const index = axis.find(x);
       if (index < 0 || y < 20) return null;
       const part = parts[index];
-      const open = part.visits ? { from: part.from, to: part.to } : null;
-      if (!entry) return { open, box: [boxes[index].x, 24, boxes[index].width, height - 28], tip: tipFor(part) };
+      if (!entry) return { ...axis.into(part), box: [axis.boxes[index].x, 24, axis.boxes[index].width, height - 28], tip: tipFor(part) };
+      const count = part.sites.get(entry[0]) ?? 0;
       return {
-        open,
-        box: [boxes[index].x, TOP + row * ROW + 2, boxes[index].width, ROW - 4],
-        tip: `<strong>${plural(part.sites.get(entry[0]) ?? 0, "visit")}</strong><span>${escapeHtml(nameOf(entry[0]))}</span><span>${formatRange(part.from, part.to)}, ${formatCount(part.visits)} in all</span>`,
+        // An empty cell still leads into its dates, but within a day there are no pages behind it.
+        ...axis.into(parts.length === 24 && visits ? { ...part, visits: count } : part, entry[0]),
+        box: axis.box(index, TOP + row * ROW, ROW),
+        tip: `<strong>${plural(count, "visit")}</strong><span>${escapeHtml(nameOf(entry[0]))}</span><span>${whenOf(part)}, ${formatCount(part.visits)} in all</span>`,
       };
     },
   };
-}
-
-// ---- B: a square per day ---------------------------------------------------------------
-function calendar({ overview, from, to, width }) {
-  const LEFT = 34, HEAD = 44 + eraRoom(), CELL = Math.min(26, (width - LEFT) / 53.2), BLOCK = HEAD + 7 * CELL + 22;
-  const days = buckets(overview, from, to, "day");
-  const scale = levels(days.map((day) => day.visits));
-  const years = [...new Set(days.map((day) => day.from.slice(0, 4)))].reverse();
-  const place = (day) => {
-    const start = `${day.slice(0, 4)}-01-01`;
-    const at = dayCount(start, day) - 1 + weekday(start);
-    return { x: LEFT + Math.floor(at / 7) * CELL, y: years.indexOf(day.slice(0, 4)) * BLOCK + HEAD + (at % 7) * CELL };
-  };
-  const months = buckets(overview, from, to, "month");
-  const html = svgOf(width, years.length * BLOCK, `
-    ${years.map((year, index) => {
-      const visits = days.reduce((sum, day) => sum + (day.from.startsWith(year) ? day.visits : 0), 0);
-      return `
-        <text class="year" x="${LEFT}" y="${index * BLOCK + 16}">${year}</text>
-        <text class="figure" x="${LEFT + 46}" y="${index * BLOCK + 16}">${plural(visits, "visit")}</text>
-        ${["Mon", "", "Wed", "", "Fri", "", "Sun"].map((name, row) => `<text class="figure" x="${LEFT - 6}" y="${index * BLOCK + HEAD + (row + 0.7) * CELL}" text-anchor="end">${name}</text>`).join("")}`;
-    }).join("")}
-    ${months.map((month) => `<text class="figure" x="${place(month.from).x}" y="${place(month.from).y - weekday(month.from) * CELL - 7}">${monthName(month.from)}</text>`).join("")}
-    ${days.map((day) => {
-      const { x, y } = place(day.from);
-      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(CELL - 2).toFixed(1)}" height="${(CELL - 2).toFixed(1)}" rx="3" fill="${level(scale.of(day.visits))}" />`;
-    }).join("")}`, "Visits on every day, by week and weekday");
-  return {
-    html,
-    note: legend(scale, UNIT.day),
-    // A week in which the browser changed belongs to the new one.
-    eraRows: years.map((year, index) => {
-      const own = days.filter((day) => day.from.startsWith(year));
-      const top = index * BLOCK + HEAD - 21;
-      return {
-        from: own[0].from, to: own.at(-1).from, top, bottom: index * BLOCK + HEAD + 7 * CELL, right: width,
-        x: (day) => place(day).x,
-        end: (day) => (day < own.at(-1).from ? place(addDays(day, 1)).x - 2 : place(day).x + CELL - 2),
-      };
-    }),
-    after: `
-      <div class="long-months">
-        ${months.filter((month) => month.visits).sort((a, b) => b.from.slice(0, 4) - a.from.slice(0, 4) || (a.from < b.from ? -1 : 1)).map((month) => `
-          <button type="button" data-open-from="${month.from}" data-open-to="${month.to}" title="Go into ${monthName(month.from)} ${month.from.slice(0, 4)}">
-            <span>${monthName(month.from)} ${month.from.slice(0, 4)}</span><b>${formatCount(month.visits)}</b>
-            <ul>${topSites(month, 4)}</ul>
-          </button>`).join("")}
-      </div>`,
-    locate(x, y) {
-      const year = years[Math.floor(y / BLOCK)];
-      const row = Math.floor(((y % BLOCK) - HEAD) / CELL);
-      const column = Math.floor((x - LEFT) / CELL);
-      if (!year || row < 0 || row > 6 || column < 0) return null;
-      const name = addDays(`${year}-01-01`, column * 7 + row - weekday(`${year}-01-01`));
-      const day = name.startsWith(year) && name >= from && name <= to ? days[dayCount(from, name) - 1] : null;
-      if (!day) return null;
-      const spot = place(name);
-      return { open: day.visits ? { from: name, to: name } : null, box: [spot.x - 1, spot.y - 1, CELL, CELL], tip: tipFor(day) };
-    },
-  };
-}
-
-// ---- C: bars split between the top sites -----------------------------------------------
-function stack({ overview, from, to, total, width, colours }) {
-  const LEFT = 54, TOP = 24, TALL = 400, height = TOP + TALL + 6;
-  const unit = unitFor(dayCount(from, to), width - LEFT, 9);
-  const parts = buckets(overview, from, to, unit);
-  const top = ranked(total.sites).slice(0, SERIES.length).map(([site]) => site);
-  const taken = new Set(top.map((site) => colours.get(site)));
-  const free = SERIES.filter((colour) => !taken.has(colour));
-  const colour = new Map(top.map((site) => [site, colours.get(site) ?? free.shift()]));
-  const { xOf, boxes, find } = columns(from, to, parts, LEFT, width);
-  const most = Math.max(1, ...parts.map((part) => part.visits));
-  const round = 10 ** Math.floor(Math.log10(most));
-  const step = [1, 2, 5, 10].map((times) => (times * round) / 2).find((size) => most / size <= 5) ?? round;
-  const lines = [];
-  for (let value = Math.max(1, Math.round(step)); value <= most; value += Math.max(1, Math.round(step))) lines.push(value);
-  const yOf = (value) => TOP + TALL - (value / most) * TALL;
-  const split = (part) => {
-    const named = top.map((site) => [site, part.sites.get(site) ?? 0]);
-    return [...named, [null, part.visits - named.reduce((sum, [, visits]) => sum + visits, 0)]];
-  };
-  const html = svgOf(width, height, `
-    <g class="axis">${monthAxis(from, to, xOf, height)}</g>
-    <g class="grid">${lines.map((value) => `<line x1="${LEFT}" x2="${width}" y1="${yOf(value)}" y2="${yOf(value)}" /><text class="figure" x="${LEFT - 6}" y="${yOf(value) + 4}" text-anchor="end">${formatCount(value)}</text>`).join("")}</g>
-    ${parts.map((part, index) => {
-      let below = 0;
-      return split(part).map(([site, visits]) => {
-        if (!visits) return "";
-        const tall = (visits / most) * TALL;
-        const y = yOf(below + visits);
-        below += visits;
-        return `<rect x="${boxes[index].x.toFixed(1)}" width="${Math.max(1, boxes[index].width - 1).toFixed(1)}" y="${y.toFixed(1)}" height="${Math.max(0.5, tall - (tall > 4 ? 1.5 : 0)).toFixed(1)}" fill="${site ? colour.get(site) : REST}" />`;
-      }).join("");
-    }).join("")}`, `Visits ${UNIT[unit]}, split between the most visited sites`);
-  return {
-    html,
-    eraRows: eraRow(from, to, xOf, height, width),
-    note: `<div class="long-legend">${top.map((site) => `<span><i style="background:${colour.get(site)}"></i>${escapeHtml(nameOf(site))}</span>`).join("")}<span><i style="background:${REST}"></i>all others</span></div>`,
-    locate(x, y) {
-      const index = find(x);
-      if (index < 0 || y < TOP) return null;
-      const part = parts[index];
-      return {
-        open: part.visits ? { from: part.from, to: part.to } : null,
-        box: [boxes[index].x - 1, TOP, boxes[index].width + 1, TALL],
-        tip: `<strong>${plural(part.visits, "visit")}</strong><span>${formatRange(part.from, part.to)}</span>
-          <ul>${split(part).filter(([, visits]) => visits).reverse().map(([site, visits]) => `<li><i style="background:${site ? colour.get(site) : REST}"></i><b>${formatCount(visits)}</b> ${escapeHtml(site ? nameOf(site) : "all others")}</li>`).join("")}</ul>`,
-      };
-    },
-  };
-}
-
-// ---- D: hours down, days across --------------------------------------------------------
-function hours({ overview, from, to, width }) {
-  const LEFT = 54, TOP = 88, ROW = 17, height = TOP + 24 * ROW + 4;
-  const unit = unitFor(dayCount(from, to), width - LEFT, 3);
-  const parts = buckets(overview, from, to, unit);
-  const scale = levels(parts.flatMap((part) => part.hours));
-  const { xOf, boxes, find } = columns(from, to, parts, LEFT, width);
-  const html = svgOf(width, height, `
-    <g class="axis">${monthAxis(from, to, xOf, height)}</g>
-    ${totals(parts, boxes, 24, 52)}
-    ${[0, 3, 6, 9, 12, 15, 18, 21].map((hour) => `<text class="figure" x="${LEFT - 6}" y="${TOP + hour * ROW + 12}" text-anchor="end">${HOUR(hour)}</text>`).join("")}
-    ${parts.map((part, index) => part.hours.map((visits, hour) => (visits
-      ? `<rect x="${boxes[index].x.toFixed(1)}" y="${TOP + hour * ROW}" width="${boxes[index].width.toFixed(1)}" height="${ROW - 1}" fill="${level(scale.of(visits))}" />` : "")).join("")).join("")}`,
-  "Visits by hour of the day, over time");
-  return {
-    html,
-    eraRows: eraRow(from, to, xOf, height, width),
-    note: legend(scale, unit === "day" ? "an hour" : `an hour, over ${UNIT[unit]}`),
-    locate(x, y) {
-      const index = find(x);
-      if (index < 0 || y < 20) return null;
-      const part = parts[index];
-      const open = part.visits ? { from: part.from, to: part.to } : null;
-      const hour = Math.floor((y - TOP) / ROW);
-      if (y < TOP || hour > 23) return { open, box: [boxes[index].x, 24, boxes[index].width, height - 28], tip: tipFor(part) };
-      return {
-        open,
-        box: [boxes[index].x, TOP + hour * ROW, boxes[index].width, ROW - 1],
-        tip: `<strong>${plural(part.hours[hour], "visit")}</strong><span>${HOUR(hour)}–${HOUR(hour + 1)}</span><span>${formatRange(part.from, part.to)}, ${formatCount(part.visits)} in all</span>`,
-      };
-    },
-  };
-}
-
-/// The colours of the stacked bars: by what is visited most in the whole history.
-export function siteColours(overview) {
-  const sum = new Map();
-  if (overview?.days.length) {
-    for (const part of buckets(overview, overview.days[0].day, overview.days.at(-1).day, "year")) {
-      for (const [site, visits] of part.sites) sum.set(site, (sum.get(site) ?? 0) + visits);
-    }
-  }
-  return new Map(ranked(sum).slice(0, SERIES.length).map(([site], index) => [site, SERIES[index]]));
 }
