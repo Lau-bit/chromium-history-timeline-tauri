@@ -1,3 +1,6 @@
+mod abc_test;
+mod store;
+
 use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -60,6 +63,8 @@ struct ImportReport {
 struct RefreshReport {
     sources_refreshed: usize,
     inserted_visits: usize,
+    /// None if this machine has no permanent store.
+    store: Option<store::StoreReport>,
     failures: Vec<String>,
     reports: Vec<ImportReport>,
     manifest_path: Option<String>,
@@ -106,6 +111,7 @@ struct VisitItem {
     tags: Vec<String>,
     note: String,
     favicon: Option<String>,
+    category: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +119,37 @@ struct VisitItem {
 struct TimelineResponse {
     visits: Vec<VisitItem>,
     total: i64,
+}
+
+/// One local day of the overview. `sites` is (index into `domains`, visits), busiest first;
+/// `browsers` the same with `HistoryOverview::browsers`, in no order.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverviewDay {
+    day: String,
+    visits: u32,
+    pages: u32,
+    first_ms: i64,
+    last_ms: i64,
+    hours: [u32; 24],
+    categories: [u32; CATEGORIES.len()],
+    sites: Vec<(u32, u32)>,
+    browsers: Vec<(u32, u32)>,
+}
+
+/// The whole matching history, a row per day that had visits, oldest first. Every view longer
+/// than a day is added up from these. Distinct pages do not add up, so they come per period.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryOverview {
+    visits: i64,
+    pages: i64,
+    domains: Vec<String>,
+    browsers: Vec<String>,
+    days: Vec<OverviewDay>,
+    week_pages: BTreeMap<String, u32>,
+    month_pages: BTreeMap<String, u32>,
+    year_pages: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,7 +244,7 @@ struct SitesResponse {
     coverage: SitesCoverage,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchInput {
     query: Option<String>,
@@ -215,6 +252,10 @@ struct SearchInput {
     date_to: Option<String>,
     saved_only: Option<bool>,
     limit: Option<i64>,
+    // The Filters panel. Absent or "all" keeps everything.
+    browser: Option<String>,
+    category: Option<String>,
+    domain_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,6 +381,17 @@ fn open_app_db(app: &AppHandle) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|error| format!("Failed to open database: {error}"))?;
     init_db(&conn)?;
     Ok(conn)
+}
+
+/// A connection of its own for the imports, so that the window can go on reading meanwhile.
+fn import_connection(app: &AppHandle) -> Result<Connection, String> {
+    let open = || -> rusqlite::Result<Connection> {
+        let conn = Connection::open(db_path(app).map_err(|_| rusqlite::Error::InvalidQuery)?)?;
+        conn.busy_timeout(std::time::Duration::from_secs(20))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(conn)
+    };
+    open().map_err(|error| format!("Failed to open database: {error}"))
 }
 
 fn init_db(conn: &Connection) -> Result<(), String> {
@@ -651,7 +703,7 @@ fn build_agent_manifest(app: &AppHandle, conn: &Connection) -> Result<serde_json
             "sources": "agent_sources",
         },
         "notes": [
-            "SNAPSHOT, NOT A FEED: this database only changes when the user opens the app and imports. Anything after covers_to is absent here, which is not the same as no browsing.",
+            "SNAPSHOT, NOT A FEED: this database only changes while the app is open, which brings it up to date from the permanent store (~/hermes-browsing/visits.db) and the browsers when it starts. Anything after covers_to is absent here, which is not the same as no browsing.",
             "Read through the agent_* views, not the raw tables. The views are a versioned contract; the tables underneath are free to change.",
             "agent_visits already excludes sources marked excluded.",
             "`visits` counts ACTIVE sources only, matching every aggregate. `visits_including_excluded` is the raw table count. They differ only when excluded_sources > 0 — note that timeline.mjs's own `status` reports the raw count while its `summary` and `top` report the active one.",
@@ -875,13 +927,11 @@ fn profile_name(path: &Path) -> String {
 
 fn browser_from_path(path: &Path) -> String {
     let lower = path.to_string_lossy().to_lowercase();
-    if lower.contains("vivaldi") {
-        "Vivaldi".into()
-    } else if lower.contains("chrome") {
-        "Chrome".into()
-    } else {
-        "Chromium".into()
-    }
+    store::browser_roots()
+        .into_iter()
+        .find(|(_, root)| lower.starts_with(&root.to_string_lossy().to_lowercase()))
+        .map_or("Chromium", |(browser, _)| browser)
+        .into()
 }
 
 fn source_info(conn: &Connection, source_id: i64) -> Result<SourceInfo, String> {
@@ -940,15 +990,6 @@ fn list_sources_inner(conn: &Connection) -> Result<Vec<SourceInfo>, String> {
         .map_err(|error| format!("Failed to map sources: {error}"))
 }
 
-fn candidate_roots() -> Vec<(String, PathBuf)> {
-    let mut roots = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        roots.push(("Chrome".into(), PathBuf::from(&local).join("Google\\Chrome\\User Data")));
-        roots.push(("Vivaldi".into(), PathBuf::from(local).join("Vivaldi\\User Data")));
-    }
-    roots
-}
-
 fn detect_profiles_inner(conn: &Connection) -> Vec<ProfileCandidate> {
     let excluded: HashMap<String, bool> = conn
         .prepare("SELECT profile_path FROM excluded_profiles")
@@ -965,7 +1006,7 @@ fn detect_profiles_inner(conn: &Connection) -> Vec<ProfileCandidate> {
         .unwrap_or_default();
 
     let mut candidates = Vec::new();
-    for (browser, root) in candidate_roots() {
+    for (browser, root) in store::browser_roots() {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
@@ -978,7 +1019,7 @@ fn detect_profiles_inner(conn: &Connection) -> Vec<ProfileCandidate> {
             if history.is_file() {
                 let path_string = path.to_string_lossy().to_string();
                 candidates.push(ProfileCandidate {
-                    browser: browser.clone(),
+                    browser: browser.into(),
                     profile_name: profile_name(&path),
                     path: path_string.clone(),
                     history_path: history.to_string_lossy().to_string(),
@@ -1013,20 +1054,11 @@ fn session_keys(visits: &mut [VisitItem]) {
 fn visit_query(conn: &Connection, input: SearchInput) -> Result<TimelineResponse, String> {
     let query = input.query.unwrap_or_default().trim().to_string();
     let like = format!("%{}%", query.to_lowercase());
-    let limit = input.limit.unwrap_or(500).clamp(25, 5000);
+    // The timeline asks for whole days, and one day has held 2996 visits.
+    let limit = input.limit.unwrap_or(500).clamp(25, 20_000) as usize;
     let saved_only = input.saved_only.unwrap_or(false);
-    let date_from = input
-        .date_from
-        .as_deref()
-        .and_then(|date| DateTime::parse_from_rfc3339(&format!("{date}T00:00:00+00:00")).ok())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(i64::MIN);
-    let date_to = input
-        .date_to
-        .as_deref()
-        .and_then(|date| DateTime::parse_from_rfc3339(&format!("{date}T23:59:59+00:00")).ok())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(i64::MAX);
+    let (date_from, date_to) = local_day_bounds(input.date_from.as_deref(), input.date_to.as_deref());
+    let filter = VisitFilter::new(&input.browser, &input.category, &input.domain_kind);
 
     let where_saved = if saved_only {
         "AND (p.pinned = 1 OR p.note <> '' OR p.tags_json <> '[]')"
@@ -1036,7 +1068,7 @@ fn visit_query(conn: &Connection, input: SearchInput) -> Result<TimelineResponse
     let where_query = if query.is_empty() {
         ""
     } else {
-        "AND (lower(p.title) LIKE ?4 OR lower(p.url) LIKE ?4 OR lower(p.domain) LIKE ?4)"
+        "AND (lower(p.title) LIKE ?3 OR lower(p.url) LIKE ?3 OR lower(p.domain) LIKE ?3)"
     };
     let sql = format!(
         r#"
@@ -1050,7 +1082,6 @@ fn visit_query(conn: &Connection, input: SearchInput) -> Result<TimelineResponse
         {where_saved}
         {where_query}
         ORDER BY v.visit_time_ms DESC
-        LIMIT ?3
         "#
     );
 
@@ -1058,40 +1089,287 @@ fn visit_query(conn: &Connection, input: SearchInput) -> Result<TimelineResponse
         .prepare(&sql)
         .map_err(|error| format!("Failed to prepare history query: {error}"))?;
     let mut rows = if query.is_empty() {
-        stmt.query(params![date_from, date_to, limit])
+        stmt.query(params![date_from, date_to])
     } else {
-        stmt.query(params![date_from, date_to, limit, like])
+        stmt.query(params![date_from, date_to, like])
     }
     .map_err(|error| format!("Failed to query history: {error}"))?;
 
     let mut visits = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| format!("Failed to read history row: {error}"))?
-    {
-        let visit_time_ms: i64 = row.get(8).map_err(|error| error.to_string())?;
-        visits.push(VisitItem {
-            visit_id: row.get(0).map_err(|error| error.to_string())?,
-            page_id: row.get(1).map_err(|error| error.to_string())?,
-            source_id: row.get(2).map_err(|error| error.to_string())?,
-            browser: row.get(3).map_err(|error| error.to_string())?,
-            profile_name: row.get(4).map_err(|error| error.to_string())?,
-            title: row.get(5).map_err(|error| error.to_string())?,
-            url: row.get(6).map_err(|error| error.to_string())?,
-            domain: row.get(7).map_err(|error| error.to_string())?,
-            visit_time_ms,
-            visit_time: format_ms(visit_time_ms),
-            day: day_key(visit_time_ms),
-            session_key: String::new(),
-            pinned: row.get::<_, i64>(9).map_err(|error| error.to_string())? != 0,
-            tags: tags_from_json(row.get(10).map_err(|error| error.to_string())?),
-            note: row.get(11).map_err(|error| error.to_string())?,
-            favicon: row.get(12).map_err(|error| error.to_string())?,
-        });
+    while visits.len() < limit {
+        let Some(row) = rows
+            .next()
+            .map_err(|error| format!("Failed to read history row: {error}"))?
+        else {
+            break;
+        };
+        let visit = visit_item(row).map_err(|error| error.to_string())?;
+        let saved = Saved { pinned: visit.pinned, tagged: !visit.tags.is_empty(), noted: !visit.note.is_empty() };
+        if filter.keeps_browser(&visit.browser) && filter.keeps_page(&visit.domain, visit.category, saved) {
+            visits.push(visit);
+        }
     }
     let total = visits.len() as i64;
     session_keys(&mut visits);
     Ok(TimelineResponse { visits, total })
+}
+
+/// A row of the visit queries: they all select the same thirteen columns.
+fn visit_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<VisitItem> {
+    let (title, url, domain): (String, String, String) = (row.get(5)?, row.get(6)?, row.get(7)?);
+    let visit_time_ms: i64 = row.get(8)?;
+    let pinned = row.get::<_, i64>(9)? != 0;
+    let tags = tags_from_json(row.get(10)?);
+    let note: String = row.get(11)?;
+    let category = timeline_category(&domain, &title, &url, pinned || !tags.is_empty() || !note.is_empty());
+    Ok(VisitItem {
+        visit_id: row.get(0)?,
+        page_id: row.get(1)?,
+        source_id: row.get(2)?,
+        browser: row.get(3)?,
+        profile_name: row.get(4)?,
+        title,
+        url,
+        domain,
+        visit_time_ms,
+        visit_time: format_ms(visit_time_ms),
+        day: day_key(visit_time_ms),
+        session_key: String::new(),
+        pinned,
+        tags,
+        note,
+        favicon: row.get(12)?,
+        category,
+    })
+}
+
+const CATEGORIES: [&str; 6] = ["saved", "dev", "media", "search", "shopping", "other"];
+
+/// The category the timeline shows and filters by. The agent-facing packets have their own
+/// (`category_for_visit`), whose names are part of what agents read.
+fn timeline_category(domain: &str, title: &str, url: &str, saved: bool) -> &'static str {
+    const WORDS: [(&str, &[&str]); 4] = [
+        ("dev", &["github", "gitlab", "stackoverflow", "localhost", "developer", "docs.", "npmjs", "crates.io", "rust", "python", "tauri", "vite"]),
+        ("media", &["youtube", "netflix", "spotify", "deezer", "twitch", "video", "music", "podcast"]),
+        ("search", &["google", "duckduckgo", "bing", "search", "chatgpt", "claude", "perplexity"]),
+        ("shopping", &["amazon", "ebay", "shop", "store", "cart", "checkout", "binance", "bank", "paypal", "stripe", "price"]),
+    ];
+    if saved {
+        return "saved";
+    }
+    let text = format!("{domain} {title} {url}").to_lowercase();
+    WORDS
+        .iter()
+        .find(|(_, words)| words.iter().any(|word| text.contains(word)))
+        .map_or("other", |(name, _)| name)
+}
+
+#[derive(Clone, Copy)]
+struct Saved {
+    pinned: bool,
+    tagged: bool,
+    noted: bool,
+}
+
+/// What the Filters panel asks for. `None` keeps everything.
+struct VisitFilter {
+    browser: Option<String>,
+    category: Option<String>,
+    domain_kind: Option<String>,
+}
+
+impl VisitFilter {
+    fn new(browser: &Option<String>, category: &Option<String>, domain_kind: &Option<String>) -> Self {
+        let set = |value: &Option<String>| value.clone().filter(|value| !value.is_empty() && value != "all");
+        Self { browser: set(browser), category: set(category), domain_kind: set(domain_kind) }
+    }
+
+    fn keeps_browser(&self, browser: &str) -> bool {
+        self.browser.as_deref().map_or(true, |wanted| wanted == browser)
+    }
+
+    fn keeps_page(&self, domain: &str, category: &str, saved: Saved) -> bool {
+        let in_category = match self.category.as_deref() {
+            None => true,
+            Some("tagged") => saved.tagged,
+            Some("noted") => saved.noted,
+            Some("saved") => saved.pinned || saved.tagged || saved.noted,
+            Some(wanted) => wanted == category,
+        };
+        in_category
+            && match self.domain_kind.as_deref() {
+                Some("root") => domain == parent_domain_for(domain),
+                Some("subdomain") => domain != parent_domain_for(domain),
+                _ => true,
+            }
+    }
+}
+
+/// Local time for visits read in order: the zone offset is looked up once per quarter of an
+/// hour instead of once per visit.
+struct LocalClock {
+    quarter: i64,
+    offset: i64,
+}
+
+impl LocalClock {
+    fn new() -> Self {
+        Self { quarter: i64::MIN, offset: 0 }
+    }
+
+    /// (days since 1970, second of the day)
+    fn at(&mut self, ms: i64) -> (i32, i64) {
+        if ms.div_euclid(900_000) != self.quarter {
+            self.quarter = ms.div_euclid(900_000);
+            self.offset = Utc
+                .timestamp_millis_opt(ms)
+                .single()
+                .map_or(0, |dt| i64::from(dt.with_timezone(&Local).offset().local_minus_utc()));
+        }
+        let local = ms.div_euclid(1000) + self.offset;
+        (local.div_euclid(86_400) as i32, local.rem_euclid(86_400))
+    }
+}
+
+/// Everything longer than a day is drawn from this, so it covers every matching visit: a
+/// "month" made of the newest few hundred visits was really the last two days.
+fn history_overview_query(conn: &Connection, input: &SearchInput) -> Result<HistoryOverview, String> {
+    struct Page {
+        domain: u32,
+        category: usize,
+        // The last day, week, month and year this page was counted in. Visits come oldest
+        // first, so a period that is left never comes back.
+        counted: [i32; 4],
+    }
+    let fail = |error: rusqlite::Error| format!("Failed to add up history: {error}");
+    let filter = VisitFilter::new(&input.browser, &input.category, &input.domain_kind);
+    let saved_only = input.saved_only.unwrap_or(false);
+    let like = format!("%{}%", input.query.as_deref().unwrap_or_default().trim().to_lowercase());
+
+    let mut domains: Vec<String> = Vec::new();
+    let mut domain_index: HashMap<String, u32> = HashMap::new();
+    let mut pages: HashMap<i64, Page> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, domain, title, url, pinned, tags_json <> '[]', note <> '' FROM pages
+             WHERE ?1 = '%%' OR lower(title) LIKE ?1 OR lower(url) LIKE ?1 OR lower(domain) LIKE ?1",
+        )
+        .map_err(fail)?;
+    let mut rows = stmt.query(params![like]).map_err(fail)?;
+    while let Some(row) = rows.next().map_err(fail)? {
+        let domain: String = row.get(1).map_err(fail)?;
+        let saved = Saved {
+            pinned: row.get(4).map_err(fail)?,
+            tagged: row.get(5).map_err(fail)?,
+            noted: row.get(6).map_err(fail)?,
+        };
+        let is_saved = saved.pinned || saved.tagged || saved.noted;
+        let (title, url): (String, String) = (row.get(2).map_err(fail)?, row.get(3).map_err(fail)?);
+        let category = timeline_category(&domain, &title, &url, is_saved);
+        if (saved_only && !is_saved) || !filter.keeps_page(&domain, category, saved) {
+            continue;
+        }
+        let site = if domain.is_empty() { "unknown".to_string() } else { domain };
+        let index = *domain_index.entry(site).or_insert_with_key(|domain| {
+            domains.push(domain.clone());
+            domains.len() as u32 - 1
+        });
+        let category = CATEGORIES.iter().position(|name| *name == category).unwrap_or(CATEGORIES.len() - 1);
+        pages.insert(row.get(0).map_err(fail)?, Page { domain: index, category, counted: [i32::MIN; 4] });
+    }
+
+    let mut overview = HistoryOverview {
+        visits: 0,
+        pages: 0,
+        domains,
+        browsers: Vec::new(),
+        days: Vec::new(),
+        week_pages: BTreeMap::new(),
+        month_pages: BTreeMap::new(),
+        year_pages: BTreeMap::new(),
+    };
+    let (from, to) = local_day_bounds(input.date_from.as_deref(), input.date_to.as_deref());
+    let mut stmt = conn
+        .prepare(
+            "SELECT v.visit_time_ms, v.page_id, s.browser FROM visits v
+             JOIN sources s ON s.id = v.source_id
+             WHERE s.excluded = 0 AND v.visit_time_ms BETWEEN ?1 AND ?2
+             ORDER BY v.visit_time_ms",
+        )
+        .map_err(fail)?;
+    let mut rows = stmt.query(params![from, to]).map_err(fail)?;
+
+    let mut day_number = i32::MIN;
+    let mut keys = [i32::MIN; 4];
+    let mut names = [String::new(), String::new(), String::new()];
+    let mut sites: HashMap<u32, u32> = HashMap::new();
+    let mut clock = LocalClock::new();
+    while let Some(row) = rows.next().map_err(fail)? {
+        let ms: i64 = row.get(0).map_err(fail)?;
+        let Some(page) = pages.get_mut(&row.get(1).map_err(fail)?) else {
+            continue;
+        };
+        let browser = row.get_ref(2).map_err(fail)?.as_str().unwrap_or_default();
+        if !filter.keeps_browser(browser) {
+            continue;
+        }
+        let browser = overview.browsers.iter().position(|name| name == browser).unwrap_or_else(|| {
+            overview.browsers.push(browser.to_string());
+            overview.browsers.len() - 1
+        }) as u32;
+        let (number, second) = clock.at(ms);
+        if number != day_number {
+            close_day(&mut overview.days, &mut sites);
+            day_number = number;
+            let date = chrono::NaiveDate::default() + Duration::days(i64::from(number));
+            let monday = date - Duration::days(i64::from(date.weekday().num_days_from_monday()));
+            keys = [number, number - date.weekday().num_days_from_monday() as i32, date.year() * 12 + date.month0() as i32, date.year()];
+            names = [monday.format("%Y-%m-%d").to_string(), date.format("%Y-%m").to_string(), date.format("%Y").to_string()];
+            overview.days.push(OverviewDay {
+                day: date.format("%Y-%m-%d").to_string(),
+                visits: 0,
+                pages: 0,
+                first_ms: ms,
+                last_ms: ms,
+                hours: [0; 24],
+                categories: [0; CATEGORIES.len()],
+                sites: Vec::new(),
+                browsers: Vec::new(),
+            });
+        }
+        let day = overview.days.last_mut().expect("a day was opened above");
+        overview.visits += 1;
+        day.visits += 1;
+        day.last_ms = ms;
+        day.hours[(second / 3600) as usize] += 1;
+        day.categories[page.category] += 1;
+        match day.browsers.iter_mut().find(|(index, _)| *index == browser) {
+            Some((_, visits)) => *visits += 1,
+            None => day.browsers.push((browser, 1)),
+        }
+        *sites.entry(page.domain).or_insert(0) += 1;
+        if page.counted[0] == i32::MIN {
+            overview.pages += 1;
+        }
+        if page.counted[0] != keys[0] {
+            day.pages += 1;
+        }
+        for (index, counts) in [&mut overview.week_pages, &mut overview.month_pages, &mut overview.year_pages].into_iter().enumerate() {
+            if page.counted[index + 1] != keys[index + 1] {
+                *counts.entry(names[index].clone()).or_insert(0) += 1;
+            }
+        }
+        page.counted = keys;
+    }
+    close_day(&mut overview.days, &mut sites);
+    Ok(overview)
+}
+
+fn close_day(days: &mut [OverviewDay], sites: &mut HashMap<u32, u32>) {
+    if let Some(day) = days.last_mut() {
+        day.sites.extend(sites.drain());
+        day.sites.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
 }
 
 fn page_visits(conn: &Connection, page_id: i64, center_ms: Option<i64>) -> Result<Vec<VisitItem>, String> {
@@ -1136,25 +1414,7 @@ fn page_visits(conn: &Connection, page_id: i64, center_ms: Option<i64>) -> Resul
 
     let mut visits = Vec::new();
     while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        let visit_time_ms: i64 = row.get(8).map_err(|error| error.to_string())?;
-        visits.push(VisitItem {
-            visit_id: row.get(0).map_err(|error| error.to_string())?,
-            page_id: row.get(1).map_err(|error| error.to_string())?,
-            source_id: row.get(2).map_err(|error| error.to_string())?,
-            browser: row.get(3).map_err(|error| error.to_string())?,
-            profile_name: row.get(4).map_err(|error| error.to_string())?,
-            title: row.get(5).map_err(|error| error.to_string())?,
-            url: row.get(6).map_err(|error| error.to_string())?,
-            domain: row.get(7).map_err(|error| error.to_string())?,
-            visit_time_ms,
-            visit_time: format_ms(visit_time_ms),
-            day: day_key(visit_time_ms),
-            session_key: String::new(),
-            pinned: row.get::<_, i64>(9).map_err(|error| error.to_string())? != 0,
-            tags: tags_from_json(row.get(10).map_err(|error| error.to_string())?),
-            note: row.get(11).map_err(|error| error.to_string())?,
-            favicon: row.get(12).map_err(|error| error.to_string())?,
-        });
+        visits.push(visit_item(row).map_err(|error| error.to_string())?);
     }
     session_keys(&mut visits);
     Ok(visits)
@@ -1219,7 +1479,7 @@ fn pick_profile_folder(app: AppHandle) -> Result<Option<String>, String> {
     let selected = app
         .dialog()
         .file()
-        .set_title("Select a Chrome or Vivaldi profile folder")
+        .set_title("Select a browser profile folder")
         .blocking_pick_folder();
     selected
         .map(|folder| {
@@ -1231,87 +1491,88 @@ fn pick_profile_folder(app: AppHandle) -> Result<Option<String>, String> {
         .transpose()
 }
 
-#[tauri::command]
-fn import_profile(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    profile_path: String,
-    browser: Option<String>,
-) -> Result<ImportReport, String> {
+// `async` here and below: a plain command runs on the thread that draws the window.
+#[tauri::command(async)]
+fn import_profile(app: AppHandle, profile_path: String, browser: Option<String>) -> Result<ImportReport, String> {
     // The explicit per-profile Import stays exhaustive: it is the one that has to
     // be able to pick up rows a browser backfilled behind the watermark.
-    import_profile_inner(&app, &state, profile_path, browser, false)
+    import_profile_inner(&app, &mut import_connection(&app)?, profile_path, browser, false)
+        .map(|report| report.expect("only an incremental import can have nothing to read"))
 }
 
-/// Re-import every registered, non-excluded source in one go.
-///
-/// The whole "SNAPSHOT, NOT A FEED" caveat that external readers have to attach
-/// to every number out of this database exists because refreshing it was a
-/// four-step manual chore per profile. One call makes it a button, so the
-/// snapshot can be current whenever the app is opened.
-#[tauri::command]
-fn refresh_all_sources(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<RefreshReport, String> {
-    // Collect first and release the lock: the import path takes it itself.
-    let targets: Vec<(String, String)> = {
-        let conn = state.db.lock().map_err(|error| error.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT profile_path, browser FROM sources WHERE excluded = 0 ORDER BY browser, profile_name")
-            .map_err(|error| format!("Failed to list sources: {error}"))?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|error| format!("Failed to read sources: {error}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("Failed to map sources: {error}"))?
-    };
-
-    let mut imported = Vec::new();
+/// Bring the database up to now: first everything the permanent store has that is not here,
+/// then what each browser has saved since the store was last filled.
+#[tauri::command(async)]
+fn refresh_all_sources(app: AppHandle) -> Result<RefreshReport, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().map_err(|error| error.to_string())?;
+    let mut conn = import_connection(&app)?;
     let mut failures = Vec::new();
-    let mut inserted_visits = 0usize;
+
+    let store = store::store_file().and_then(|file| {
+        store::import_store(&mut conn, &file).map_err(|error| failures.push(error)).ok()
+    });
+    let mut inserted_visits = store.as_ref().map_or(0, |report| report.inserted_visits);
+
+    let targets: Vec<(String, String)> = conn
+        .prepare("SELECT profile_path, browser FROM sources WHERE excluded = 0 ORDER BY browser, profile_name")
+        .and_then(|mut stmt| stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+        .map_err(|error| format!("Failed to list sources: {error}"))?;
+    let mut imported = Vec::new();
     for (profile_path, browser) in targets {
-        // Incremental: read only visits at or after what this source already
-        // holds. A full re-scan of every profile took ~3 minutes measured over
-        // 94k visits, which is too slow to be the thing that keeps the snapshot
-        // current — and being current is the entire point of this command.
-        match import_profile_inner(&app, &state, profile_path.clone(), Some(browser), true) {
-            Ok(report) => {
+        // Incremental: read only visits at or after what this source already holds.
+        match import_profile_inner(&app, &mut conn, profile_path.clone(), Some(browser), true) {
+            Ok(Some(report)) => {
                 inserted_visits += report.inserted_visits;
                 imported.push(report);
+            }
+            // Nothing new is up to date as well: readers judge the age of this database by it.
+            Ok(None) => {
+                let now = params![now_rfc3339(), profile_path];
+                let _ = conn.execute("UPDATE sources SET last_import_at = ?1 WHERE profile_path = ?2", now);
             }
             // One locked or moved profile must not abort the others.
             Err(error) => failures.push(format!("{profile_path}: {error}")),
         }
     }
 
-    let manifest_path = {
-        let conn = state.db.lock().map_err(|error| error.to_string())?;
-        write_agent_manifest(&app, &conn)
-    };
+    let _ = checkpoint_wal(&conn);
+    let manifest_path = write_agent_manifest(&app, &conn);
     Ok(RefreshReport {
         sources_refreshed: imported.len(),
         inserted_visits,
+        store,
         failures,
         reports: imported,
         manifest_path,
     })
 }
 
+/// None if an incremental import found the browser's files as it left them.
 fn import_profile_inner(
     app: &AppHandle,
-    state: &tauri::State<'_, AppState>,
+    conn: &mut Connection,
     profile_path: String,
     browser: Option<String>,
     incremental: bool,
-) -> Result<ImportReport, String> {
+) -> Result<Option<ImportReport>, String> {
     let profile = PathBuf::from(&profile_path);
     let history = profile.join("History");
     if !history.is_file() {
         return Err("Selected folder does not contain a Chromium History file.".into());
     }
 
-    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    // Taken before the copy: a visit saved during it makes a new mark for the next time.
+    let mark = store::file_mark(&history);
+    let mark_key = format!("read:{profile_path}");
+    let read_before: Option<String> = conn
+        .query_row("SELECT value FROM app_meta WHERE key = ?1", [&mark_key], |row| row.get(0))
+        .optional()
+        .map_err(|error| format!("Failed to read the last import: {error}"))?;
+    if incremental && read_before.as_deref() == Some(mark.as_str()) {
+        return Ok(None);
+    }
+
     let excluded: Option<String> = conn
         .query_row(
             "SELECT profile_path FROM excluded_profiles WHERE profile_path = ?1",
@@ -1356,10 +1617,10 @@ fn import_profile_inner(
         .map(|value| value.as_millis())
         .unwrap_or(0);
     let copy_path = temp_dir.join(format!("history-import-{source_id}-{suffix}.sqlite"));
-    fs::copy(&history, &copy_path)
+    store::copy_live(&history, &copy_path)
         .map_err(|error| format!("Failed to copy browser History safely: {error}"))?;
 
-    let browser_conn = Connection::open_with_flags(&copy_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let browser_conn = Connection::open(&copy_path)
         .map_err(|error| format!("Failed to open copied History database: {error}"))?;
 
     // The floor for an incremental run: the newest visit this source already
@@ -1385,6 +1646,7 @@ fn import_profile_inner(
         FROM visits
         JOIN urls ON urls.id = visits.url
         WHERE visits.visit_time > 0 AND urls.url <> ''
+          AND (COALESCE(visits.transition, 0) & 255) <> 3 -- a frame inside a page, not a page
         "#;
     let sql = match since_chrome_us {
         Some(_) => format!("{sql} AND visits.visit_time >= ?1 ORDER BY visits.visit_time ASC"),
@@ -1411,40 +1673,12 @@ fn import_profile_inner(
         let title: String = row.get(2).map_err(|error| error.to_string())?;
         let visit_time_ms = chrome_time_to_unix_ms(row.get::<_, i64>(3).map_err(|error| error.to_string())?);
         let transition_code: i64 = row.get(4).map_err(|error| error.to_string())?;
-        let domain = domain_for(&url);
-        let normalized_url = normalize_url(&url);
-
-        tx.execute(
-            r#"
-            INSERT INTO pages (url, normalized_url, title, domain, first_visit_ms, last_visit_ms, visit_count)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0)
-            ON CONFLICT(url) DO UPDATE SET
-                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE pages.title END,
-                domain = CASE WHEN excluded.domain <> '' THEN excluded.domain ELSE pages.domain END,
-                first_visit_ms = MIN(COALESCE(pages.first_visit_ms, excluded.first_visit_ms), excluded.first_visit_ms),
-                last_visit_ms = MAX(COALESCE(pages.last_visit_ms, excluded.last_visit_ms), excluded.last_visit_ms)
-            "#,
-            params![url, normalized_url, title, domain, visit_time_ms],
-        )
-        .map_err(|error| format!("Failed to upsert page: {error}"))?;
-        let page_id: i64 = tx
-            .query_row("SELECT id FROM pages WHERE url = ?1", [&url], |row| row.get(0))
-            .map_err(|error| format!("Failed to resolve page id: {error}"))?;
-
-        let changed = tx
-            .execute(
-                r#"
-                INSERT OR IGNORE INTO visits
-                    (source_id, page_id, browser_visit_id, visit_time_ms, transition_code)
-                VALUES (?1, ?2, ?3, ?4, ?5)
-                "#,
-                params![source_id, page_id, browser_visit_id, visit_time_ms, transition_code],
-            )
-            .map_err(|error| format!("Failed to insert visit: {error}"))?;
-        if changed == 0 {
-            skipped_duplicates += 1;
-        } else {
+        let added = store::add_visit(&tx, source_id, browser_visit_id, (&url, &title), visit_time_ms, transition_code)
+            .map_err(|error| format!("Failed to save visit: {error}"))?;
+        if added {
             inserted_visits += 1;
+        } else {
+            skipped_duplicates += 1;
         }
     }
 
@@ -1473,16 +1707,21 @@ fn import_profile_inner(
         params![now_rfc3339(), source_id],
     )
     .map_err(|error| format!("Failed to mark source imported: {error}"))?;
+    tx.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)", params![mark_key, mark])
+        .map_err(|error| format!("Failed to mark source imported: {error}"))?;
     tx.commit().map_err(|error| format!("Failed to commit import: {error}"))?;
 
-    let _ = fs::remove_file(&copy_path);
+    drop(rows);
+    drop(stmt);
+    drop(browser_conn);
+    store::remove_copy(&copy_path);
     // An import is the one moment the WAL is guaranteed to have grown, and the
     // one moment the manifest is guaranteed to be out of date. Do both here so
     // an external reader never has to pay for either.
-    let checkpoint = checkpoint_wal(&conn);
-    let manifest_path = write_agent_manifest(app, &conn);
-    Ok(ImportReport {
-        source: source_info(&conn, source_id)?,
+    let checkpoint = checkpoint_wal(conn);
+    let manifest_path = write_agent_manifest(app, conn);
+    Ok(Some(ImportReport {
+        source: source_info(conn, source_id)?,
         copied_from: history.to_string_lossy().to_string(),
         total_seen,
         inserted_visits,
@@ -1490,7 +1729,7 @@ fn import_profile_inner(
         checkpoint,
         manifest_path,
         incremental: since_chrome_us.is_some(),
-    })
+    }))
 }
 
 /// Parse `hermes-status/browse-exclude.txt` the way the reader does: strip `#`
@@ -1652,6 +1891,13 @@ fn set_source_excluded(
 #[tauri::command]
 fn delete_source(state: tauri::State<'_, AppState>, source_id: i64) -> Result<bool, String> {
     let conn = state.db.lock().map_err(|error| error.to_string())?;
+    // Or the next refresh would bring it back from the permanent store.
+    conn.execute(
+        "INSERT OR REPLACE INTO excluded_profiles (profile_path, reason)
+         SELECT profile_path, 'Deleted in Sources' FROM sources WHERE id = ?1",
+        [source_id],
+    )
+    .map_err(|error| format!("Failed to remember the deletion: {error}"))?;
     conn.execute("DELETE FROM sources WHERE id = ?1", [source_id])
         .map_err(|error| format!("Failed to delete source: {error}"))?;
     conn.execute(
@@ -1702,6 +1948,12 @@ fn search_history(
 }
 
 #[tauri::command]
+fn history_overview(state: tauri::State<'_, AppState>, input: SearchInput) -> Result<HistoryOverview, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    history_overview_query(&conn, &input)
+}
+
+#[tauri::command]
 fn get_page_detail(
     state: tauri::State<'_, AppState>,
     page_id: i64,
@@ -1747,6 +1999,7 @@ fn get_page_detail(
                     date_to: None,
                     saved_only: Some(false),
                     limit: Some(18),
+                    ..Default::default()
                 },
             )
             .map(|response| response.visits)
@@ -1840,153 +2093,137 @@ fn get_saved_context(state: tauri::State<'_, AppState>) -> Result<Vec<SavedItem>
 }
 
 #[tauri::command]
-fn list_sites(
-    state: tauri::State<'_, AppState>,
-    input: Option<SitesInput>,
-) -> Result<SitesResponse, String> {
-    let input = input.unwrap_or_default();
-    let (window_start, window_end) =
-        local_day_bounds(input.date_from.as_deref(), input.date_to.as_deref());
+fn list_sites(state: tauri::State<'_, AppState>, input: Option<SitesInput>) -> Result<SitesResponse, String> {
     let conn = state.db.lock().map_err(|error| error.to_string())?;
-
-    let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT p.domain,
-                   COUNT(DISTINCT p.id) AS page_count,
-                   COUNT(v.id) AS visit_count,
-                   MIN(v.visit_time_ms) AS first_visit_ms,
-                   MAX(v.visit_time_ms) AS last_visit_ms,
-                   COUNT(DISTINCT CASE WHEN p.pinned = 1 OR p.note <> '' OR p.tags_json <> '[]' THEN p.id END) AS saved_pages,
-                   COUNT(DISTINCT v.source_id) AS source_count,
-                   COUNT(DISTINCT date(v.visit_time_ms / 1000, 'unixepoch', 'localtime')) AS active_days,
-                   group_concat(DISTINCT s.browser) AS browsers,
-                   f.data_url
-            FROM pages p
-            JOIN visits v ON v.page_id = p.id
-            JOIN sources s ON s.id = v.source_id
-            LEFT JOIN favicons f ON f.domain = p.domain
-            WHERE s.excluded = 0 AND p.domain <> ''
-              AND v.visit_time_ms BETWEEN ?1 AND ?2
-            GROUP BY p.domain
-            ORDER BY visit_count DESC, p.domain ASC
-            "#,
-        )
-        .map_err(|error| format!("Failed to prepare sites query: {error}"))?;
-    let rows = stmt
-        .query_map(params![window_start, window_end], |row| {
-            let domain: String = row.get(0)?;
-            let first: Option<i64> = row.get(3)?;
-            let last: Option<i64> = row.get(4)?;
-            let browsers: Option<String> = row.get(8)?;
-            Ok(SiteItem {
-                parent_domain: parent_domain_for(&domain),
-                domain,
-                page_count: row.get(1)?,
-                visit_count: row.get(2)?,
-                first_visit_ms: first,
-                first_visit: first.map(format_ms),
-                last_visit_ms: last,
-                last_visit: last.map(format_ms),
-                saved_count: row.get(5)?,
-                source_count: row.get(6)?,
-                active_days: row.get(7)?,
-                browsers: browsers
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(|name| name.trim().to_string())
-                    .filter(|name| !name.is_empty())
-                    .collect(),
-                favicon: row.get(9)?,
-            })
-        })
-        .map_err(|error| format!("Failed to read sites: {error}"))?;
-    let sites = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to map sites: {error}"))?;
-
-    let coverage = sites_coverage(
-        &conn,
-        input.date_from.clone(),
-        input.date_to.clone(),
-        window_start,
-        window_end,
-    )?;
-    Ok(SitesResponse { sites, coverage })
+    sites_query(&conn, &input.unwrap_or_default()).map_err(|error| format!("Failed to read sites: {error}"))
 }
 
-fn sites_coverage(
-    conn: &Connection,
-    date_from: Option<String>,
-    date_to: Option<String>,
-    window_start: i64,
-    window_end: i64,
-) -> Result<SitesCoverage, String> {
-    let (data_first, data_last, data_visits) = conn
-        .query_row(
-            r#"
-            SELECT MIN(v.visit_time_ms), MAX(v.visit_time_ms), COUNT(v.id)
-            FROM visits v
-            JOIN sources s ON s.id = v.source_id
-            WHERE s.excluded = 0
-            "#,
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, Option<i64>>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .map_err(|error| format!("Failed to read database coverage: {error}"))?;
+/// Every site with its numbers, busiest first, and what the window holds. Counted here in one
+/// pass over the visits: SQLite took 1.4 s for a year of them, most of it on local dates.
+fn sites_query(conn: &Connection, input: &SitesInput) -> rusqlite::Result<SitesResponse> {
+    #[derive(Default)]
+    struct Site {
+        domain: String,
+        pages: i64,
+        saved: i64,
+        visits: i64,
+        first_ms: i64,
+        last_ms: i64,
+        active_days: i64,
+        last_day: Option<i32>,
+        sources: Vec<i64>,
+        browsers: Vec<String>,
+    }
+    struct Page {
+        site: usize,
+        saved: bool,
+        seen: bool,
+    }
+    let mut sites: Vec<Site> = Vec::new();
+    let mut site_index: HashMap<String, usize> = HashMap::new();
+    let mut pages: HashMap<i64, Page> = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, domain, pinned = 1 OR note <> '' OR tags_json <> '[]' FROM pages WHERE domain <> ''")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let site = *site_index.entry(row.get(1)?).or_insert_with_key(|domain| {
+            sites.push(Site { domain: domain.clone(), ..Default::default() });
+            sites.len() - 1
+        });
+        pages.insert(row.get(0)?, Page { site, saved: row.get(2)?, seen: false });
+    }
+    let browsers: HashMap<i64, String> = conn
+        .prepare("SELECT id, browser FROM sources WHERE excluded = 0")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
 
-    let (window_first, window_last, window_visits, window_pages, window_domains, window_active_days) =
-        conn.query_row(
-            r#"
-            SELECT MIN(v.visit_time_ms),
-                   MAX(v.visit_time_ms),
-                   COUNT(v.id),
-                   COUNT(DISTINCT p.id),
-                   COUNT(DISTINCT p.domain),
-                   COUNT(DISTINCT date(v.visit_time_ms / 1000, 'unixepoch', 'localtime'))
-            FROM visits v
-            JOIN pages p ON p.id = v.page_id
-            JOIN sources s ON s.id = v.source_id
-            WHERE s.excluded = 0 AND p.domain <> ''
-              AND v.visit_time_ms BETWEEN ?1 AND ?2
-            "#,
-            params![window_start, window_end],
-            |row| {
-                Ok((
-                    row.get::<_, Option<i64>>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            },
-        )
-        .map_err(|error| format!("Failed to read window coverage: {error}"))?;
+    let (window_start, window_end) = local_day_bounds(input.date_from.as_deref(), input.date_to.as_deref());
+    let mut stmt = conn.prepare(
+        "SELECT visit_time_ms, page_id, source_id FROM visits WHERE visit_time_ms BETWEEN ?1 AND ?2 ORDER BY visit_time_ms",
+    )?;
+    let mut rows = stmt.query(params![window_start, window_end])?;
+    let mut clock = LocalClock::new();
+    let (mut first, mut last, mut last_day) = (None, None, None);
+    let mut window_active_days = 0;
+    while let Some(row) = rows.next()? {
+        let (ms, source): (i64, i64) = (row.get(0)?, row.get(2)?);
+        let (Some(page), Some(browser)) = (pages.get_mut(&row.get(1)?), browsers.get(&source)) else {
+            continue;
+        };
+        let (day, _) = clock.at(ms);
+        let site = &mut sites[page.site];
+        if site.visits == 0 {
+            site.first_ms = ms;
+        }
+        site.visits += 1;
+        site.last_ms = ms;
+        if site.last_day.replace(day) != Some(day) {
+            site.active_days += 1;
+        }
+        if !std::mem::replace(&mut page.seen, true) {
+            site.pages += 1;
+            site.saved += i64::from(page.saved);
+        }
+        if !site.sources.contains(&source) {
+            site.sources.push(source);
+            if !site.browsers.contains(browser) {
+                site.browsers.push(browser.clone());
+            }
+        }
+        if last_day.replace(day) != Some(day) {
+            window_active_days += 1;
+        }
+        first = first.or(Some(ms));
+        last = Some(ms);
+    }
 
-    Ok(SitesCoverage {
-        date_from,
-        date_to,
+    sites.retain(|site| site.visits > 0);
+    sites.sort_by(|a, b| b.visits.cmp(&a.visits).then_with(|| a.domain.cmp(&b.domain)));
+    let mut favicons: HashMap<String, String> = conn
+        .prepare("SELECT domain, data_url FROM favicons")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let (data_first, data_last, data_visits): (Option<i64>, Option<i64>, i64) = conn.query_row(
+        "SELECT MIN(visit_time_ms), MAX(visit_time_ms), COUNT(*) FROM visits
+         WHERE source_id IN (SELECT id FROM sources WHERE excluded = 0)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let coverage = SitesCoverage {
+        date_from: input.date_from.clone(),
+        date_to: input.date_to.clone(),
         data_first_ms: data_first,
         data_last_ms: data_last,
         data_first: data_first.map(format_ms),
         data_last: data_last.map(format_ms),
         data_visits,
-        window_first_ms: window_first,
-        window_last_ms: window_last,
-        window_first: window_first.map(format_ms),
-        window_last: window_last.map(format_ms),
-        window_visits,
-        window_pages,
-        window_domains,
+        window_first_ms: first,
+        window_last_ms: last,
+        window_first: first.map(format_ms),
+        window_last: last.map(format_ms),
+        window_visits: sites.iter().map(|site| site.visits).sum(),
+        window_pages: sites.iter().map(|site| site.pages).sum(),
+        window_domains: sites.len() as i64,
         window_active_days,
-    })
+    };
+    let sites = sites
+        .into_iter()
+        .map(|site| SiteItem {
+            parent_domain: parent_domain_for(&site.domain),
+            favicon: favicons.remove(&site.domain),
+            domain: site.domain,
+            page_count: site.pages,
+            visit_count: site.visits,
+            first_visit_ms: Some(site.first_ms),
+            first_visit: Some(format_ms(site.first_ms)),
+            last_visit_ms: Some(site.last_ms),
+            last_visit: Some(format_ms(site.last_ms)),
+            saved_count: site.saved,
+            source_count: site.sources.len() as i64,
+            active_days: site.active_days,
+            browsers: site.browsers,
+        })
+        .collect();
+    Ok(SitesResponse { sites, coverage })
 }
 
 #[tauri::command]
@@ -2004,6 +2241,7 @@ fn context_packet(
             date_to: None,
             saved_only: Some(false),
             limit: Some(limit.unwrap_or(20).clamp(5, 50)),
+            ..Default::default()
         },
     )?;
     let saved = get_saved_context_from_conn(&conn, 20)?;
@@ -2127,6 +2365,7 @@ fn llm_search_input(input: &LlmContextInput, defaults: &LlmDefaults, limit: i64)
         date_to: input.date_to.clone(),
         saved_only: Some(false),
         limit: Some(limit),
+        ..Default::default()
     }
 }
 
@@ -2684,6 +2923,7 @@ fn apply_dark_titlebar(app: &tauri::App) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(abc_test::init())
         .setup(|app| {
             #[cfg(windows)]
             apply_dark_titlebar(app);
@@ -2718,6 +2958,7 @@ pub fn run() {
             remove_profile_exclusion,
             resolve_agent_request,
             search_history,
+            history_overview,
             set_source_excluded,
             update_llm_defaults,
             update_page_meta
@@ -2805,6 +3046,81 @@ mod tests {
         // The UI can produce from > to. It must yield an empty window, not panic.
         let (lo, hi) = local_day_bounds(Some("2026-06-01"), Some("2026-01-01"));
         assert!(lo > hi, "a reversed range should select nothing");
+    }
+
+    // ------------------------------------------------------------- overview --
+
+    /// Two pages on two sites, visited at local wall-clock times.
+    fn history(visits: &[(&str, i64)]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sources (id, browser, profile_name, profile_path, history_path) VALUES (1, 'Vivaldi', 'Default', 'x', 'x');
+             INSERT INTO pages (id, url, normalized_url, title, domain) VALUES
+               (1, 'https://github.com/a', '', 'A', 'github.com'), (2, 'https://m.yle.fi/b', '', 'B', 'm.yle.fi');",
+        )
+        .unwrap();
+        for (id, (at, page)) in visits.iter().enumerate() {
+            let naive = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M").unwrap();
+            let ms = Local.from_local_datetime(&naive).single().unwrap().timestamp_millis();
+            conn.execute(
+                "INSERT INTO visits (source_id, page_id, browser_visit_id, visit_time_ms) VALUES (1, ?1, ?2, ?3)",
+                params![page, id as i64, ms],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn asking(filters: serde_json::Value) -> SearchInput {
+        serde_json::from_value(filters).unwrap()
+    }
+
+    #[test]
+    fn overview_counts_a_page_once_per_period() {
+        // 28 Dec 2026 is the Monday of the week that runs into 2027.
+        let conn = history(&[("2026-12-28 00:10", 1), ("2026-12-28 23:50", 1), ("2026-12-31 12:00", 1), ("2027-01-01 12:00", 1), ("2027-01-01 13:00", 2)]);
+        let all = history_overview_query(&conn, &asking(serde_json::json!({}))).unwrap();
+        assert_eq!((all.visits, all.pages), (5, 2));
+        let days: Vec<_> = all.days.iter().map(|day| (day.day.as_str(), day.visits, day.pages)).collect();
+        assert_eq!(days, [("2026-12-28", 2, 1), ("2026-12-31", 1, 1), ("2027-01-01", 2, 2)]);
+        assert_eq!((all.days[0].hours[0], all.days[0].hours[23]), (1, 1), "hours are local");
+        assert_eq!((all.browsers.join(","), &all.days[0].browsers), ("Vivaldi".into(), &vec![(0, 2)]));
+        assert_eq!(all.week_pages, BTreeMap::from([("2026-12-28".to_string(), 2)]));
+        assert_eq!(all.month_pages, BTreeMap::from([("2026-12".to_string(), 1), ("2027-01".to_string(), 2)]));
+        assert_eq!(all.year_pages, BTreeMap::from([("2026".to_string(), 1), ("2027".to_string(), 2)]));
+    }
+
+    #[test]
+    fn sites_are_counted_within_the_window() {
+        let conn = history(&[("2026-03-01 00:05", 1), ("2026-03-01 23:55", 2), ("2026-03-02 00:05", 1), ("2026-03-02 09:00", 1)]);
+        let window = |from: Option<&str>| SitesInput { date_from: from.map(Into::into), date_to: None };
+        let all = sites_query(&conn, &window(None)).unwrap();
+        let rows: Vec<_> = all.sites.iter().map(|site| (site.domain.as_str(), site.visit_count, site.page_count, site.active_days)).collect();
+        assert_eq!(rows, [("github.com", 3, 1, 2), ("m.yle.fi", 1, 1, 1)]);
+        assert_eq!((all.coverage.window_visits, all.coverage.window_active_days), (4, 2));
+        let later = sites_query(&conn, &window(Some("2026-03-02"))).unwrap();
+        assert_eq!((later.sites.len(), later.coverage.window_visits, later.coverage.data_visits), (1, 2, 4));
+        conn.execute("UPDATE sources SET excluded = 1", []).unwrap();
+        assert!(sites_query(&conn, &window(None)).unwrap().sites.is_empty());
+    }
+
+    #[test]
+    fn overview_and_visit_list_agree_on_dates_and_filters() {
+        let conn = history(&[("2026-03-01 00:05", 1), ("2026-03-01 23:55", 2), ("2026-03-02 00:05", 1)]);
+        for (filters, expected) in [
+            (serde_json::json!({ "dateFrom": "2026-03-01", "dateTo": "2026-03-01" }), 2),
+            (serde_json::json!({ "category": "dev" }), 2),
+            (serde_json::json!({ "domainKind": "subdomain" }), 1),
+            (serde_json::json!({ "query": "yle" }), 1),
+            (serde_json::json!({ "browser": "Chrome" }), 0),
+            (serde_json::json!({ "browser": "all", "category": "all", "domainKind": "all", "query": "" }), 3),
+            (serde_json::json!({ "savedOnly": true }), 0),
+        ] {
+            let overview = history_overview_query(&conn, &asking(filters.clone())).unwrap();
+            let list = visit_query(&conn, asking(filters.clone())).unwrap();
+            assert_eq!((overview.visits, list.total), (expected, expected), "{filters}");
+        }
     }
 
     // -------------------------------------------------------------- domains --

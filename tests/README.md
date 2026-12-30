@@ -1,6 +1,6 @@
 # Tests
 
-Four suites. The Rust ones are self-contained; the three `.mjs` ones drive the **running
+Five suites. The Rust ones and `history.test.mjs` are self-contained; the three `.mjs` ones drive the **running
 release build** over its CDP debug port and assert on what it actually renders, so they need
 the app up and they read the real database.
 
@@ -9,6 +9,7 @@ the app up and they read the real database.
 ```bash
 # 1. Pure logic — no app, no database.
 cd src-tauri && cargo test
+node --test tests/history.test.mjs     # from the project folder: dates, periods, paging
 
 # 2. Start the app with a debug port, then find it.
 td run chromium-history-timeline-tauri --no-focus-steal
@@ -16,14 +17,14 @@ td run chromium-history-timeline-tauri --no-focus-steal
 curl -s http://127.0.0.1:9401/json/list | grep title
 
 # 3. The three live suites.
-CDP_PORT=9401 node tests/ui-tests.mjs        # 27 behavioural assertions
+CDP_PORT=9401 node tests/ui-tests.mjs        # 32 behavioural assertions
 CDP_PORT=9401 node tests/layout-tests.mjs    # 1120x680, 1280x800, 1920x1080
 node tests/contract-tests.mjs                # app <-> hermes-tools/timeline.mjs
 ```
 
 ## What each covers
 
-**`cargo test`** (15) — the pure functions where a silent error costs data. The important one
+**`cargo test`** (22) — the pure functions where a silent error costs data. The important one
 is `chrome_time_roundtrip_never_moves_the_floor_forward`: the incremental import converts a
 stored unix-ms watermark back into Chromium microseconds to use as a query floor, and
 microseconds are lost on the way in. A floor landing *earlier* re-reads a few rows the UNIQUE
@@ -33,8 +34,9 @@ bogus `co.uk` group) so it stays a decision rather than a surprise, and that
 `read_browse_excludes` parses byte-identically to `readExcludes()` in
 `hermes-tools/lib/browsing.mjs`.
 
-**`ui-tests.mjs`** (27) — Sites filtering/sorting/grouping/limits, the window presets,
-degenerate ranges (reversed, year 2099), span bars staying inside their tracks, 2D labels not
+**`ui-tests.mjs`** (32) — Sites filtering/sorting/grouping/limits, the window presets,
+degenerate ranges (reversed, year 2099), that All, Year, Month, Week and Day each add up to every visit in the
+database, that 2D and List page through every day whole, span bars staying inside their tracks, 2D labels not
 escaping the lane field at all three densities, every timeline mode, every tab, and a full
 **curated-layer round trip**: pin + tag + note a page, confirm it reaches the Saved tab, the
 Sites saved-only filter and the agent manifest, then undo it and confirm the layer is back to

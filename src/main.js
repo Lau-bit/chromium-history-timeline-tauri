@@ -1,19 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
+import { CATEGORIES, eras, escapeHtml, formatCount, formatRange, pageEnd, pageStart, periodRange, periodTitle, periods, plural, ranked } from "./history.js";
+import { LOOKS as LONG_LOOKS, renderLong, siteColours } from "./longview.js";
+import { createRange } from "./range.js";
+import { eraNames, useLook as useEraLook } from "./eras.js";
+import { startAbcTests } from "./looks-abc.js";
 
 const app = document.querySelector("#app");
-const DAY_TIMELINE_PAGE_SIZE = 14;
-const DAY_TIMELINE_PAGE_STEP = 10;
-const LONG_TIMELINE_PAGE_SIZE = 12;
+const PERIOD_PAGE = { day: 14, week: 12, month: 12, year: 12 };
+// Where a click on a period leads: into it, one step finer.
+const FINER = { year: "month", month: "day", week: "day", day: "2d" };
+const MODE_KEY = "timeline-mode";
 
 const state = {
   tab: "timeline",
-  timelineMode: "2d",
+  timelineMode: localStorage.getItem(MODE_KEY) || "all",
   summary: null,
   profiles: [],
   sources: [],
-  visits: [],
+  history: null, // the overview of every visit the filters let through
+  overview: null, // the same within the date range
+  eras: [], // the main browser of each time, whatever is searched for
+  visits: [], // the days on the open 2D or List page
+  visitsFor: "",
+  favicons: new Map(),
+  longLook: LONG_LOOKS[0].id,
   selectedPageId: null,
   detail: null,
   saved: [],
@@ -22,18 +34,15 @@ const state = {
   agentAccess: null,
   llmDefaults: null,
   status: "Ready",
-  filters: { query: "", dateFrom: "", dateTo: "", savedOnly: false, browser: "all", category: "all", domainKind: "all", limit: 700 },
+  filters: { query: "", dateFrom: "", dateTo: "", savedOnly: false, browser: "all", category: "all", domainKind: "all" },
   settings: { showFavicons: true, persistentLabels: false, density: "comfortable", laneCount: 7, jitter: true, colorBy: "domain", peakHours: false, peakSensitivity: 62 },
-  timelinePage: { "2d": 0, list: 0, day: 0, week: 0, month: 0 },
+  timelinePage: {},
   sitesCoverage: null,
   siteView: {
     query: "",
     sort: "visits",
     dir: "desc",
     group: "parent",
-    window: "all",
-    customFrom: "",
-    customTo: "",
     browser: "all",
     domainKind: "all",
     minVisits: 0,
@@ -55,18 +64,19 @@ app.innerHTML = `
         <div class="searchbox">
           <input id="search" placeholder="Search title, URL, domain, date..." />
         </div>
-        <input id="date-from" type="date" title="Filter visits from this date" />
-        <input id="date-to" type="date" title="Filter visits through this date" />
+        <div id="range-corner" class="range-corner" hidden></div>
         <label class="check" title="Show only pages you intentionally saved: pinned pages, tagged pages, or pages with notes."><input id="saved-only" type="checkbox" /> saved</label>
         <div class="mode-toggle" aria-label="Timeline mode">
-          <button data-timeline-mode="2d" class="active" title="Daily 2D graph with one fixed 00-24 scale per day">2D</button>
-          <button data-timeline-mode="day" title="Daily summary cards with activity visualizations">Day</button>
-          <button data-timeline-mode="week" title="Weekly summary cards, paged 12 weeks at a time">Week</button>
-          <button data-timeline-mode="month" title="Monthly summary cards, paged 12 months at a time">Month</button>
+          <button data-timeline-mode="all" title="The whole date range in one picture">All</button>
+          <button data-timeline-mode="year" title="A summary card per year">Year</button>
+          <button data-timeline-mode="month" title="A summary card per month">Month</button>
+          <button data-timeline-mode="week" title="A summary card per week">Week</button>
+          <button data-timeline-mode="day" title="A summary card per day">Day</button>
+          <button data-timeline-mode="2d" title="Every visit as a dot, one 00-24 scale per day">2D</button>
           <button data-timeline-mode="list" title="Chronological visit list grouped by day and session">List</button>
         </div>
         <button id="run-search" title="Run the current search and date filters">Search</button>
-        <button id="refresh" title="Refresh imported source summaries and rerun the current search">Refresh</button>
+        <button id="refresh" title="Fetch what is new in the browsers, up to now">Refresh</button>
       </div>
       <div class="ribbon-row">
         <nav class="tabs" aria-label="History browser sections">
@@ -79,10 +89,10 @@ app.innerHTML = `
         </nav>
         <div class="ribbon-tools">
           <details class="ribbon-panel">
-            <summary title="Import Chrome or Vivaldi profile history">Import</summary>
+            <summary title="Import the history of one browser profile">Import</summary>
             <div class="ribbon-panel-body">
               <div class="stack">
-                <button id="detect-profiles" title="Find Chrome and Vivaldi profiles on this Windows account">Detect Chrome/Vivaldi</button>
+                <button id="detect-profiles" title="Find the browser profiles on this Windows account">Detect browsers</button>
                 <button id="pick-profile" title="Manually choose a Chromium profile folder containing a History file">Select Profile Folder</button>
               </div>
               <div id="profile-list" class="profile-list"></div>
@@ -161,15 +171,13 @@ app.innerHTML = `
       </div>
     </header>
 
+    <div id="range" class="range-row"></div>
     <div id="view" class="view"></div>
     <footer id="status" class="status"></footer>
   </main>
 
   <aside class="detail">
-    <div id="detail-view" class="detail-empty">
-      <h2>Page Detail</h2>
-      <p>Select a visit to inspect counts, nearby history, related pages, tags, pins, and notes.</p>
-    </div>
+    <div id="detail-view"></div>
   </aside>
 `;
 
@@ -180,8 +188,7 @@ const els = {
   summary: document.querySelector("#summary"),
   detail: document.querySelector("#detail-view"),
   search: document.querySelector("#search"),
-  dateFrom: document.querySelector("#date-from"),
-  dateTo: document.querySelector("#date-to"),
+  range: document.querySelector("#range"),
   savedOnly: document.querySelector("#saved-only"),
   filterBrowser: document.querySelector("#filter-browser"),
   filterCategory: document.querySelector("#filter-category"),
@@ -200,16 +207,6 @@ const els = {
 function setStatus(message) {
   state.status = message;
   els.status.textContent = message;
-}
-
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;"
-  })[char]);
 }
 
 function compactUrl(url) {
@@ -256,9 +253,11 @@ function renderShell() {
 
   renderProfiles();
   renderDetail();
+  els.range.hidden = !["timeline", "sites"].includes(state.tab);
+  range.render();
   if (state.tab === "timeline") renderTimeline();
   if (state.tab === "saved") renderSaved();
-  if (state.tab === "sites") renderSites();
+  if (state.tab === "sites") renderSitesKeepingFocus();
   if (state.tab === "sources") renderSources();
   if (state.tab === "agent") renderAgent();
   if (state.tab === "interface") renderInterface();
@@ -304,33 +303,6 @@ function groupVisits(visits) {
   return byDay;
 }
 
-function categoryForVisit(visit) {
-  const value = `${visit.domain} ${visit.title} ${visit.url}`.toLowerCase();
-  if (visit.pinned || visit.note || visit.tags?.length) return "saved";
-  if (/(github|gitlab|stackoverflow|localhost|developer|docs\.|npmjs|crates\.io|rust|python|tauri|vite)/.test(value)) return "dev";
-  if (/(youtube|netflix|spotify|deezer|twitch|video|music|podcast)/.test(value)) return "media";
-  if (/(google|duckduckgo|bing|search|chatgpt|claude|perplexity)/.test(value)) return "search";
-  if (/(amazon|ebay|shop|store|cart|checkout|binance|bank|paypal|stripe|price)/.test(value)) return "shopping";
-  return "other";
-}
-
-function parentDomain(domain) {
-  const parts = String(domain || "").split(".").filter(Boolean);
-  return parts.length <= 2 ? parts.join(".") : parts.slice(-2).join(".");
-}
-
-function visibleVisits() {
-  return state.visits.filter((visit) => {
-    if (state.filters.browser !== "all" && visit.browser !== state.filters.browser) return false;
-    if (state.filters.category === "tagged" && !visit.tags?.length) return false;
-    else if (state.filters.category === "noted" && !visit.note) return false;
-    else if (state.filters.category !== "all" && state.filters.category !== "tagged" && state.filters.category !== "noted" && categoryForVisit(visit) !== state.filters.category) return false;
-    if (state.filters.domainKind === "root" && visit.domain !== parentDomain(visit.domain)) return false;
-    if (state.filters.domainKind === "subdomain" && visit.domain === parentDomain(visit.domain)) return false;
-    return true;
-  });
-}
-
 function faviconHtml(item, className = "favicon") {
   if (state.settings.showFavicons && item.favicon) {
     return `<img class="${className}" src="${item.favicon}" alt="" loading="lazy" />`;
@@ -350,85 +322,9 @@ function localDateParts(ms) {
   };
 }
 
-function weekStartDate(ms) {
-  const date = new Date(ms);
-  const day = (date.getDay() + 6) % 7;
-  date.setHours(0, 0, 0, 0);
-  date.setDate(date.getDate() - day);
-  return date;
-}
-
-function formatDateKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
 function dayStartMs(dayKey) {
   const [year, month, day] = String(dayKey).split("-").map(Number);
   return new Date(year, (month || 1) - 1, day || 1, 0, 0, 0, 0).getTime();
-}
-
-function formatMonthKey(ms) {
-  const date = new Date(ms);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
-
-function periodKey(visit, mode) {
-  if (mode === "day") return visit.day;
-  if (mode === "week") return `Week of ${formatDateKey(weekStartDate(visit.visitTimeMs))}`;
-  return formatMonthKey(visit.visitTimeMs);
-}
-
-function aggregateDomains(visits, limit = 8) {
-  const map = new Map();
-  for (const visit of visits) {
-    const key = visit.domain || "unknown";
-    if (!map.has(key)) {
-      map.set(key, { domain: key, visits: 0, pages: new Set(), favicon: visit.favicon, category: categoryForVisit(visit) });
-    }
-    const item = map.get(key);
-    item.visits += 1;
-    item.pages.add(visit.pageId);
-    if (!item.favicon && visit.favicon) item.favicon = visit.favicon;
-  }
-  return [...map.values()]
-    .map((item) => ({ ...item, pages: item.pages.size }))
-    .sort((a, b) => b.visits - a.visits || a.domain.localeCompare(b.domain))
-    .slice(0, limit);
-}
-
-function periodStats(visits, mode) {
-  const buckets = new Map();
-  for (const visit of visits) {
-    const key = periodKey(visit, mode);
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(visit);
-  }
-  const periods = [...buckets.entries()]
-    .map(([key, items]) => {
-      const sorted = [...items].sort((a, b) => a.visitTimeMs - b.visitTimeMs);
-      const pages = new Set(items.map((visit) => visit.pageId));
-      const domains = aggregateDomains(items, 10);
-      const hours = Array.from({ length: 24 }, () => 0);
-      const weekdays = Array.from({ length: 7 }, () => 0);
-      for (const visit of items) {
-        const parts = localDateParts(visit.visitTimeMs);
-        hours[parts.hour] += 1;
-        weekdays[(parts.weekday + 6) % 7] += 1;
-      }
-      return {
-        key,
-        visits: items.length,
-        pages: pages.size,
-        domains,
-        hours,
-        weekdays,
-        first: sorted[0]?.visitTime,
-        last: sorted.at(-1)?.visitTime
-      };
-    })
-    .sort((a, b) => b.key.localeCompare(a.key));
-  const maxVisits = Math.max(1, ...periods.map((period) => period.visits));
-  return { periods, maxVisits };
 }
 
 function formatHour(hour) {
@@ -478,70 +374,99 @@ function peakSummary(estimate, totalVisits) {
 }
 
 function renderTimeline() {
-  const visits = visibleVisits();
-  if (!visits.length) {
+  const mode = state.timelineMode;
+  if (!state.overview?.days.length) {
+    const outside = state.history?.days.length;
     els.view.innerHTML = `
       <section class="empty">
-        <h2>No visits loaded</h2>
-        <p>Import a Chrome or Vivaldi profile, then search or browse the timeline.</p>
+        <h2>${outside ? "No visits on these dates" : state.summary?.totalVisits ? "No visits match" : "No visits loaded"}</h2>
+        <p>${outside ? "Choose All dates above to see the whole history."
+          : state.summary?.totalVisits ? "Nothing in the history fits this search and these filters."
+          : "Press Refresh to fetch it from the browsers, or import a profile yourself."}</p>
       </section>
     `;
     return;
   }
+  if (mode === "all") renderAll();
+  else if (mode === "list") renderTimelineList(state.visits);
+  else if (mode === "2d") renderTimeline2d(state.visits);
+  else renderAggregateTimeline(mode);
+}
 
-  if (state.timelineMode === "list") {
-    renderTimelineList(visits);
-  } else if (["day", "week", "month"].includes(state.timelineMode)) {
-    renderAggregateTimeline(visits, state.timelineMode);
-  } else {
-    renderTimeline2d(visits);
+/// The dates on screen: the range, or where the history itself starts and ends.
+function shownDates() {
+  const days = state.history?.days ?? [];
+  return { from: state.filters.dateFrom || days[0]?.day, to: state.filters.dateTo || days.at(-1)?.day };
+}
+
+function renderAll() {
+  renderLong(els.view, {
+    overview: state.overview,
+    eras: state.eras,
+    ...shownDates(),
+    look: state.longLook,
+    colours: state.colours,
+    favicon: (site) => (state.settings.showFavicons ? state.favicons.get(site) : null),
+    // Into a stretch: the days of a week or a month as pictures, a single day visit by visit.
+    open: ({ from, to }) => goTo(from, to, from === to ? "2d" : "day"),
+    openSite,
+    pick: ({ from, to }) => pickRange(from, to)
+  });
+}
+
+async function goTo(from, to, mode) {
+  state.timelineMode = mode;
+  localStorage.setItem(MODE_KEY, mode);
+  await pickRange(from, to);
+}
+
+async function openSite(site) {
+  state.siteView.query = site;
+  state.tab = "sites";
+  await loadSites();
+  renderShell();
+}
+
+/// What the open page of a mode shows, as places in its list of periods, newest first.
+function pageOf(mode) {
+  const start = state.timelinePage[mode] ?? 0;
+  if (!PERIOD_PAGE[mode]) {
+    const days = [...state.overview.days].reverse();
+    return { items: days, start, end: pageEnd(days, start) };
   }
+  const items = periods(state.overview, mode);
+  return { items, start, end: Math.min(items.length, start + PERIOD_PAGE[mode]) };
 }
 
-function timelinePageSize(mode) {
-  if (mode === "week" || mode === "month") return LONG_TIMELINE_PAGE_SIZE;
-  return DAY_TIMELINE_PAGE_SIZE;
-}
-
-function timelinePageStep(mode) {
-  if (mode === "week" || mode === "month") return LONG_TIMELINE_PAGE_SIZE;
-  return DAY_TIMELINE_PAGE_STEP;
-}
-
-function pageItems(items, mode) {
-  const pageSize = timelinePageSize(mode);
-  const maxStart = Math.max(0, items.length - pageSize);
-  const start = Math.min(state.timelinePage[mode] ?? 0, maxStart);
-  state.timelinePage[mode] = start;
-  return {
-    start,
-    pageSize,
-    visible: items.slice(start, start + pageSize),
-    total: items.length
-  };
-}
-
-function timelineNav(mode, start, pageSize, total) {
-  if (total <= pageSize) return "";
-  const end = Math.min(total, start + pageSize);
-  const unit = mode === "week" ? "weeks" : mode === "month" ? "months" : "days";
-  const step = timelinePageStep(mode);
+function timelineNav(mode, { items, start, end }) {
+  if (end - start >= items.length) return "";
+  const unit = PERIOD_PAGE[mode] ? mode : "day";
+  const name = (item) => item.key ?? item.day;
+  const newest = periodRange(name(items[start]), unit).to;
+  const oldest = periodRange(name(items[end - 1]), unit).from;
   return `
-    <div class="timeline-pager" title="Use arrows to page through ${unit}.">
-      <button data-timeline-page="prev" title="Show previous ${Math.min(step, total)} ${unit}">‹</button>
-      <span>${start + 1}-${end} of ${total} ${unit}</span>
-      <button data-timeline-page="next" title="Show next ${Math.min(step, total)} ${unit}">›</button>
+    <div class="timeline-pager">
+      <button data-timeline-page="first" ${start ? "" : "disabled"} title="The newest">«</button>
+      <button data-timeline-page="newer" ${start ? "" : "disabled"} title="Newer">‹</button>
+      <span><b>${formatRange(oldest, newest)}</b> ${unit} ${formatCount(start + 1)}${end > start + 1 ? `–${formatCount(end)}` : ""} of ${formatCount(items.length)}</span>
+      <button data-timeline-page="older" ${end < items.length ? "" : "disabled"} title="Older">›</button>
+      <button data-timeline-page="last" ${end < items.length ? "" : "disabled"} title="The oldest">»</button>
     </div>
   `;
 }
 
+function turnPage(mode, where) {
+  const { items, start, end } = pageOf(mode);
+  const size = PERIOD_PAGE[mode];
+  const before = (place) => (size ? Math.max(0, place - size) : pageStart(items, place));
+  state.timelinePage[mode] = { first: 0, newer: before(start), older: end < items.length ? end : start, last: before(items.length) }[where];
+}
+
 function renderTimelineList(visits) {
-  const groups = [...groupVisits(visits).entries()];
-  const page = pageItems(groups, "list");
   els.view.innerHTML = `
-    ${timelineNav("list", page.start, page.pageSize, page.total)}
+    ${timelineNav("list", pageOf("list"))}
     <section class="timeline">
-      ${page.visible.map(([day, sessions]) => `
+      ${[...groupVisits(visits).entries()].map(([day, sessions]) => `
         <div class="day">
           <h2>${escapeHtml(day)}</h2>
           ${[...sessions.entries()].reverse().map(([session, visits]) => `
@@ -561,47 +486,52 @@ function renderTimelineList(visits) {
   `;
 }
 
-function renderAggregateTimeline(visits, mode) {
-  const { periods, maxVisits } = periodStats(visits, mode);
-  const page = pageItems(periods, mode);
+function renderAggregateTimeline(mode) {
+  const page = pageOf(mode);
+  const busiest = Math.max(1, ...page.items.map((period) => period.visits));
   els.view.innerHTML = `
-    ${timelineNav(mode, page.start, page.pageSize, page.total)}
+    ${timelineNav(mode, page)}
     <section class="aggregate-timeline ${mode}-timeline">
-      ${page.visible.map((period) => renderPeriodPanel(period, mode, maxVisits)).join("")}
+      ${page.items.slice(page.start, page.end).map((period) => renderPeriodPanel(period, mode, busiest)).join("")}
     </section>
   `;
 }
 
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
 function renderPeriodPanel(period, mode, maxVisits) {
-  const top = period.domains[0];
+  const domains = ranked(period.sites).slice(0, 10).map(([domain, visits]) => ({ domain, visits, favicon: state.favicons.get(domain) }));
+  const top = domains[0];
   const relative = Math.max(4, (period.visits / maxVisits) * 100);
+  const title = periodTitle(period.key, mode);
   return `
     <article class="period-card">
       <header>
         <div>
           <span>${escapeHtml(mode.toUpperCase())}</span>
-          <h2>${escapeHtml(period.key)}</h2>
+          <h2><button class="period-open" data-open-from="${period.from}" data-open-to="${period.to}" data-open-mode="${FINER[mode]}" title="Go into ${escapeHtml(title)}">${escapeHtml(title)}</button></h2>
         </div>
         <div class="period-metrics">
-          <strong>${period.visits}</strong>
+          <strong>${formatCount(period.visits)}</strong>
           <span>visits</span>
-          <strong>${period.pages}</strong>
+          <strong>${formatCount(period.pages)}</strong>
           <span>pages</span>
         </div>
       </header>
-      <div class="relative-meter" title="Relative popularity against the busiest ${escapeHtml(mode)}">
+      <div class="relative-meter" title="Against the busiest ${escapeHtml(mode)} there is, ${plural(maxVisits, "visit")}">
         <span style="width:${relative}%"></span>
       </div>
       <div class="period-summary">
-        <span>${escapeHtml(period.first || "unknown")}</span>
-        <span>${top ? `Top: ${escapeHtml(top.domain)} (${top.visits})` : "No dominant site"}</span>
-        <span>${escapeHtml(period.last || "unknown")}</span>
+        <span>${mode === "day" ? `First ${clock(period.firstMs)}` : `Browsing on ${plural(period.activeDays, "day")}`}</span>
+        ${eraNames(state.eras, period.from, period.to)}
+        <span>Top: ${escapeHtml(top.domain)} (${formatCount(top.visits)})</span>
+        <span>${mode === "day" ? `Last ${clock(period.lastMs)}` : plural(period.sites.size, "domain")}</span>
       </div>
       <div class="viz-grid">
         <section class="viz-panel">
           <h3>Relative Popularity</h3>
           <div class="popularity-list">
-            ${renderPopularityBars(period.domains)}
+            ${renderPopularityBars(domains)}
           </div>
         </section>
         <section class="viz-panel">
@@ -611,12 +541,17 @@ function renderPeriodPanel(period, mode, maxVisits) {
         ${mode === "day" ? `
           <section class="viz-panel">
             <h3>Visit Categories</h3>
-            ${renderCategoryBars(period.key)}
+            ${renderCategoryBars(period.categories)}
+          </section>
+        ` : mode === "year" ? `
+          <section class="viz-panel">
+            <h3>Months</h3>
+            ${renderLabelledBars(period.months, ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"])}
           </section>
         ` : `
           <section class="viz-panel">
             <h3>Weekday Mix</h3>
-            ${renderWeekdayBars(period.weekdays)}
+            ${renderLabelledBars(period.weekdays, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])}
           </section>
         `}
       </div>
@@ -629,7 +564,7 @@ function renderPopularityBars(domains) {
   return domains.map((domain) => `
     <button class="popularity-row" data-site-filter="${escapeHtml(domain.domain)}" title="Open the Sites tab filtered to ${escapeHtml(domain.domain)}">
       <span>${faviconHtml(domain)}${escapeHtml(domain.domain)}</span>
-      <b>${domain.visits}</b>
+      <b>${formatCount(domain.visits)}</b>
       <i style="width:${Math.max(4, (domain.visits / max) * 100)}%"></i>
     </button>
   `).join("") || "<p class='muted'>No domain activity.</p>";
@@ -646,30 +581,23 @@ function renderSparkBars(values, count, label) {
   `;
 }
 
-function renderWeekdayBars(values) {
-  const labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function renderLabelledBars(values, labels) {
   const max = Math.max(1, ...values);
   return `
-    <div class="weekday-bars">
+    <div class="weekday-bars" style="--bars:${values.length}">
       ${values.map((value, index) => `
         <div>
           <span>${labels[index]}</span>
-          <i style="height:${Math.max(5, (value / max) * 100)}%"></i>
-          <b>${value}</b>
+          <i style="height:${value ? Math.max(5, (value / max) * 100) : 0}%" title="${plural(value, "visit")}"></i>
+          <b>${value >= 10000 ? `${Math.round(value / 1000)}k` : value}</b>
         </div>
       `).join("")}
     </div>
   `;
 }
 
-function renderCategoryBars(dayKey) {
-  const visits = visibleVisits().filter((visit) => visit.day === dayKey);
-  const counts = new Map();
-  for (const visit of visits) {
-    const category = categoryForVisit(visit);
-    counts.set(category, (counts.get(category) ?? 0) + 1);
-  }
-  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+function renderCategoryBars(counts) {
+  const rows = CATEGORIES.map((name, index) => [name, counts[index]]).filter(([, value]) => value).sort((a, b) => b[1] - a[1]);
   const max = Math.max(1, ...rows.map(([, value]) => value));
   return `
     <div class="category-bars">
@@ -697,12 +625,10 @@ function topDomains(visits) {
 }
 
 function renderTimeline2d(visits) {
-  const groups = [...groupVisits(visits).entries()];
-  const page = pageItems(groups, "2d");
   els.view.innerHTML = `
-    ${timelineNav("2d", page.start, page.pageSize, page.total)}
+    ${timelineNav("2d", pageOf("2d"))}
     <section class="timeline-2d density-${state.settings.density} ${state.settings.persistentLabels ? "labels-persist" : ""}">
-      ${page.visible.map(([day, sessions]) => render2dDay(day, [...sessions.values()].flat())).join("")}
+      ${[...groupVisits(visits).entries()].map(([day, sessions]) => render2dDay(day, [...sessions.values()].flat())).join("")}
     </section>
   `;
 }
@@ -797,7 +723,7 @@ function render2dVisit(visit, lanes, min, span, index, persistentLabel) {
   const { lane, left, jitter } = plotInfoForVisit(visit, lanes, min, span, index);
   const title = `${visit.visitTime} · ${visit.title || visit.url}`;
   const label = labelForVisit(visit);
-  const colorKind = state.settings.colorBy === "browser" ? visit.browser : state.settings.colorBy === "category" ? categoryForVisit(visit) : visit.domain;
+  const colorKind = state.settings.colorBy === "browser" ? visit.browser : state.settings.colorBy === "category" ? visit.category : visit.domain;
   const hue = Math.abs([...String(colorKind)].reduce((total, char) => total + char.charCodeAt(0), 0) % 360);
   // Late-in-the-day dots have no room to their right, so their label grows leftwards instead.
   const side = left > 78 ? "right" : "left";
@@ -834,19 +760,19 @@ function visitRow(visit) {
   `;
 }
 
+let drawnDetail; // drawn once, so that a redraw behind it leaves a note being written alone
 function renderDetail() {
   const detail = state.detail;
+  if (detail === drawnDetail) return;
+  drawnDetail = detail;
+  app.classList.toggle("no-detail", !detail);
   if (!detail) {
-    els.detail.className = "detail-empty";
-    els.detail.innerHTML = `
-      <h2>Page Detail</h2>
-      <p>Select a visit to inspect counts, nearby history, related pages, tags, pins, and notes.</p>
-    `;
+    els.detail.innerHTML = "";
     return;
   }
-  els.detail.className = "";
   els.detail.innerHTML = `
     <div class="detail-head">
+      <button id="close-detail" aria-label="Close" title="Close">×</button>
       <span>${escapeHtml(detail.domain || "page")}</span>
       <h2>${escapeHtml(detail.title || detail.url)}</h2>
       <a href="${escapeHtml(detail.url)}" target="_blank">${escapeHtml(compactUrl(detail.url))}</a>
@@ -919,17 +845,14 @@ const SITE_SORTS = [
   ["domain", "Domain name"]
 ];
 
-// Presets are anchored to the newest visit in the database, NOT to today. The
-// database is a snapshot that only moves when a profile is imported, so
-// "last 30 days" measured from now would silently return nothing.
+// Counted back from the newest visit in the database, NOT from today: with no
+// new history for a while, "last 30 days" measured from now would return nothing.
 const SITE_WINDOWS = [
-  ["all", "All time", "Every visit in the database"],
-  ["7", "Last 7 days", "The 7 days ending at the newest visit in the database"],
-  ["30", "Last 30 days", "The 30 days ending at the newest visit in the database"],
-  ["90", "Last 90 days", "The 90 days ending at the newest visit in the database"],
-  ["365", "Last year", "The 365 days ending at the newest visit in the database"],
-  ["toolbar", "Toolbar dates", "Reuse the date range set in the toolbar above"],
-  ["custom", "Custom", "Pick an explicit range for this page only"]
+  [0, "All time", "Every visit in the database"],
+  [7, "Last 7 days", "The 7 days ending at the newest visit in the database"],
+  [30, "Last 30 days", "The 30 days ending at the newest visit in the database"],
+  [90, "Last 90 days", "The 90 days ending at the newest visit in the database"],
+  [365, "Last year", "The 365 days ending at the newest visit in the database"]
 ];
 
 const SITE_MIN_VISITS = [[0, "Any visit count"], [2, "2+ visits"], [5, "5+ visits"], [10, "10+ visits"], [50, "50+ visits"], [100, "100+ visits"]];
@@ -955,14 +878,10 @@ const TIP = {
   domains: "DOMAINS — distinct domains and subdomains with at least one visit in this window.",
   span: "DAY SPAN — calendar days from the first visit to the last, gaps included. ACTIVE DAYS — days that actually had a visit. A long span with few active days means occasional use; a span equal to the active count means daily use.",
   bar: "The bar's left edge is the first visit and its right edge the last, drawn on the window's own scale. Every bar on the page uses that same scale, so positions and lengths compare directly between rows. Gaps inside a span are not drawn.",
-  window: "The stretch of time every number on this page is computed over. It is set by the chips below and is independent of the toolbar's search and date filters.",
+  window: "The stretch of time every number on this page is computed over. It is the date range above, the same one the Timeline tab shows.",
   track: "The full extent of the database, with the current window lit inside it — so you can see how much history the numbers leave out.",
   database: "Everything imported, whatever the window: first visit to last, and the total visit count behind it."
 };
-
-function formatCount(value) {
-  return Number(value ?? 0).toLocaleString();
-}
 
 function isoDay(ms) {
   const date = new Date(ms);
@@ -980,17 +899,12 @@ function daysBetween(fromMs, toMs) {
   return Math.max(1, Math.round((toMs - fromMs) / DAY_MS) + 1);
 }
 
-/// Resolve the page's window preset into the concrete dates sent to the backend.
-function resolveSiteWindow() {
-  const view = state.siteView;
-  if (view.window === "custom") return { dateFrom: view.customFrom || null, dateTo: view.customTo || null };
-  // Read the toolbar inputs, not state.filters — the latter only catches up when
-  // a search is actually run, so typed-but-unsubmitted dates would be ignored.
-  if (view.window === "toolbar") return { dateFrom: els.dateFrom.value || null, dateTo: els.dateTo.value || null };
-  const days = Number(view.window);
-  const anchor = state.sitesCoverage?.dataLastMs;
-  if (!days || !anchor) return { dateFrom: null, dateTo: null };
-  return { dateFrom: isoDay(anchor - (days - 1) * DAY_MS), dateTo: isoDay(anchor) };
+/// The quick range that is in use, if it is one of them.
+function siteWindow() {
+  return SITE_WINDOWS.find(([days]) => {
+    const { from, to } = range.preset(days);
+    return from === state.filters.dateFrom && to === state.filters.dateTo;
+  });
 }
 
 function siteSpanDays(site) {
@@ -1117,10 +1031,8 @@ function renderSiteLegend() {
 
 function renderSiteCoverage() {
   const coverage = state.sitesCoverage;
-  const view = state.siteView;
-  const resolved = resolveSiteWindow();
-  const windowed = Boolean(resolved.dateFrom || resolved.dateTo);
-  const preset = SITE_WINDOWS.find(([value]) => value === view.window);
+  const { dateFrom, dateTo } = state.filters;
+  const preset = siteWindow();
 
   const dataFirst = coverage?.dataFirstMs;
   const dataLast = coverage?.dataLastMs;
@@ -1139,7 +1051,7 @@ function renderSiteCoverage() {
     <section class="sites-coverage">
       <header>
         <div>
-          <h2 title="${escapeHtml(`${preset ? preset[2] : "An explicit range picked on this page."}\n\n${TIP.window}`)}">${escapeHtml(preset ? preset[1] : "Custom")}</h2>
+          <h2 title="${escapeHtml(`${preset ? preset[2] : "The dates picked above."}\n\n${TIP.window}`)}">${escapeHtml(preset ? preset[1] : "Chosen dates")}</h2>
           <p title="${escapeHtml(`The earliest and latest visit that actually fall inside this window, the calendar days between them, and how many of those days had any browsing at all.\n\nIf this range is narrower than the one you asked for, the database simply holds nothing in the rest of it.`)}">${coverage?.windowVisits
             ? `${escapeHtml(dayPart(coverage.windowFirst))} → ${escapeHtml(dayPart(coverage.windowLast))} · ${formatCount(windowDays)} days, active on ${formatCount(activeDays)}`
             : "No visits in this window."}</p>
@@ -1162,23 +1074,15 @@ function renderSiteCoverage() {
 
       <div class="window-chips" role="group" aria-label="Time window">
         ${SITE_WINDOWS.map(([value, label, hint]) => `
-          <button data-site-window="${value}" class="${view.window === value ? "active" : ""}" title="${escapeHtml(hint)}">${escapeHtml(label)}</button>
+          <button data-site-window="${value}" class="${preset?.[0] === value ? "active" : ""}" title="${escapeHtml(hint)}">${escapeHtml(label)}</button>
         `).join("")}
       </div>
 
-      ${view.window === "custom" ? `
-        <div class="window-custom">
-          <label title="Earliest day to include, counted in local time. Leave empty to start at the oldest visit.">From <input id="site-date-from" type="date" value="${escapeHtml(view.customFrom)}" /></label>
-          <label title="Latest day to include, counted in local time. Leave empty to run to the newest visit.">To <input id="site-date-to" type="date" value="${escapeHtml(view.customTo)}" /></label>
-        </div>
-      ` : ""}
-
       <p class="coverage-note">
-        ${windowed
-          ? `Counts below are recomputed for ${escapeHtml(resolved.dateFrom || "the beginning")} → ${escapeHtml(resolved.dateTo || "the end")}.`
+        ${dateFrom || dateTo
+          ? `Counts below are for ${escapeHtml(dateFrom || "the beginning")} → ${escapeHtml(dateTo || "the end")}.`
           : "Counts below cover every imported visit."}
-        ${view.window === "toolbar" && !windowed ? "The toolbar has no date range set, so this is all time." : ""}
-        ${view.window !== "toolbar" ? "This window is separate from the toolbar search and date filters, which only drive the Timeline tab." : "Re-pick this chip after changing the toolbar dates."}
+        The dates are shared with the Timeline tab; the search and filters at the top are not used here.
       </p>
     </section>
   `;
@@ -1327,13 +1231,8 @@ function renderSites() {
   `;
 }
 
-/// The staleness of the snapshot, stated plainly.
-///
-/// Every external reader of this database has to attach a "SNAPSHOT, NOT A FEED"
-/// caveat to any number it quotes, because nothing refreshes it in the
-/// background. That caveat is only expensive when the snapshot is actually old,
-/// and the user is the only one who can fix it — so say so here, where the fix
-/// is one button away.
+/// How far the database reaches, stated plainly: readers outside the app (Hermes) see it
+/// only as of the last time the app was open.
 function renderFreshness() {
   const stale = state.summary?.staleDays;
   const last = state.summary?.lastImportAt;
@@ -1343,8 +1242,9 @@ function renderFreshness() {
       <div class="freshness empty">
         <div>
           <strong>Nothing imported yet</strong>
-          <span>Detect a profile below and import it once. Until then this database is empty and any agent reading it sees nothing.</span>
+          <span>Refresh fetches the history of every browser on this computer. Until then this database is empty and any agent reading it sees nothing.</span>
         </div>
+        <button id="refresh-sources">Refresh</button>
       </div>
     `;
   }
@@ -1353,10 +1253,10 @@ function renderFreshness() {
   return `
     <div class="freshness ${level}">
       <div>
-        <strong>Snapshot last imported ${escapeHtml(age)}</strong>
-        <span>${escapeHtml(dayPart(last.replace("T", " ")))} · ${formatCount(importable)} active ${importable === 1 ? "source" : "sources"}. Nothing refreshes this in the background — anything newer than the last import is simply absent, which is not the same as no browsing.</span>
+        <strong>Last brought up to date ${escapeHtml(age)}</strong>
+        <span>${escapeHtml(new Date(last).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }))} · ${formatCount(importable)} active ${importable === 1 ? "source" : "sources"}. It happens by itself when the app starts and when you come back to it, from your permanent history store and the browsers' own files.</span>
       </div>
-      <button id="refresh-sources" ${importable ? "" : "disabled"} title="Re-import every active source in one pass. Each import is incremental: only visits the database does not already have are added.">Refresh all sources</button>
+      <button id="refresh-sources" title="Fetch what is new in the browsers, up to now">Refresh</button>
     </div>
   `;
 }
@@ -1375,10 +1275,10 @@ function renderSources() {
             <strong>${escapeHtml(source.browser)} / ${escapeHtml(source.profileName)}</strong>
             <span>${escapeHtml(source.profilePath)}</span>
           </div>
-          <span>${source.visitCount} visits</span>
+          <span>${formatCount(source.visitCount)} visits</span>
           <span>${source.excluded ? "Excluded" : "Active"}</span>
           <button data-source-exclude="${source.id}" title="${source.excluded ? "Include this source in timeline searches again" : "Exclude this source from timeline searches"}">${source.excluded ? "Include" : "Exclude"}</button>
-          <button data-source-delete="${source.id}" class="danger" title="Remove this imported source from the app database only">Delete</button>
+          <button data-source-delete="${source.id}" class="danger" title="Remove this source from this app and keep it out. The browser and the permanent store keep theirs. Import › Detect browsers can let it back in.">Delete</button>
         </article>
       `).join("") || "<p class='muted'>No imported sources.</p>"}
     </section>
@@ -1602,21 +1502,64 @@ async function refreshSummary() {
   state.sources = state.summary.sources;
 }
 
+/// What is asked of the backend; the dates only where they apply.
+function question(dates) {
+  const { query, savedOnly, browser, category, domainKind } = state.filters;
+  return { query, savedOnly, browser, category, domainKind, ...dates };
+}
+
 async function runSearch() {
-  state.filters = {
-    query: els.search.value,
-    dateFrom: els.dateFrom.value || null,
-    dateTo: els.dateTo.value || null,
-    savedOnly: els.savedOnly.checked,
-    browser: state.filters.browser,
-    category: state.filters.category,
-    domainKind: state.filters.domainKind,
-    limit: 700
-  };
-  const response = await invoke("search_history", { input: state.filters });
-  state.visits = response.visits;
-  state.timelinePage = { "2d": 0, list: 0, day: 0, week: 0, month: 0 };
-  setStatus(`${response.total} visits shown`);
+  Object.assign(state.filters, { query: els.search.value, savedOnly: els.savedOnly.checked });
+  await countHistory();
+}
+
+async function loadEras() {
+  state.eras = eras(await invoke("history_overview", { input: {} }));
+}
+
+/// After a new search or filter, or new visits: everything is counted again.
+async function countHistory(keepPage = false) {
+  state.history = await invoke("history_overview", { input: question() });
+  // By the whole history without a search, so that a site keeps its colour in every view.
+  if (!state.colours || !state.filters.query) state.colours = siteColours(state.history);
+  await loadRange(keepPage);
+}
+
+async function loadRange(keepPage = false) {
+  const { dateFrom, dateTo } = state.filters;
+  state.overview = dateFrom || dateTo
+    ? await invoke("history_overview", { input: question({ dateFrom: dateFrom || null, dateTo: dateTo || null }) })
+    : state.history;
+  if (!keepPage) state.timelinePage = {};
+  state.visitsFor = "";
+  if (state.tab === "sites") await loadSites();
+  await showTimeline();
+}
+
+async function pickRange(from, to) {
+  Object.assign(state.filters, { dateFrom: from, dateTo: to });
+  await loadRange();
+}
+
+/// Draw, after fetching the visits of the open page if this mode shows single visits.
+async function showTimeline() {
+  const mode = state.timelineMode;
+  if (state.tab === "timeline" && !PERIOD_PAGE[mode] && mode !== "all" && state.overview.days.length) {
+    const { items, start, end } = pageOf(mode);
+    const [dateFrom, dateTo] = [items[end - 1].day, items[start].day];
+    const wanted = `${dateFrom} ${dateTo}`;
+    if (state.visitsFor !== wanted) {
+      const { visits } = await invoke("search_history", { input: question({ dateFrom, dateTo, limit: 20000 }) });
+      // Another page or range was asked for while this one was on its way.
+      if (state.timelineMode !== mode || pageOf(mode).start !== start) return;
+      state.visits = visits;
+      state.visitsFor = wanted;
+    }
+  }
+  if (state.overview.days.length) {
+    const { from, to } = shownDates();
+    setStatus(`${plural(state.overview.visits, "visit")}, ${formatRange(from, to)}`);
+  } else setStatus("0 visits");
   renderShell();
 }
 
@@ -1636,8 +1579,14 @@ async function loadAgentTab() {
 }
 
 async function loadSites() {
-  const response = await invoke("list_sites", { input: resolveSiteWindow() });
+  const { dateFrom, dateTo } = state.filters;
+  const response = await invoke("list_sites", { input: { dateFrom: dateFrom || null, dateTo: dateTo || null } });
   state.sites = response.sites;
+  for (const { domain, parentDomain, favicon } of state.sites) {
+    if (!favicon) continue;
+    state.favicons.set(domain, favicon);
+    if (!state.favicons.has(parentDomain)) state.favicons.set(parentDomain, favicon);
+  }
   state.sitesCoverage = response.coverage;
 }
 
@@ -1648,7 +1597,7 @@ async function selectPage(pageId) {
 }
 
 async function importProfile(profile) {
-  setStatus(`Importing ${profile.browser} / ${profile.profileName}...`);
+  setStatus(`Importing ${[profile.browser, profile.profileName].filter(Boolean).join(" / ")}...`);
   const report = await invoke("import_profile", {
     profilePath: profile.path,
     browser: profile.browser
@@ -1662,10 +1611,47 @@ async function importProfile(profile) {
 async function refreshAll() {
   await refreshSummary();
   await loadSaved();
-  if (state.tab === "sites") await loadSites();
+  await loadEras();
   if (state.tab === "agent") await loadAgentTab();
   await runSearch();
 }
+
+const REFRESH_AFTER_MS = 10 * 60 * 1000;
+let refreshing = null;
+let refreshedAt = 0;
+
+/// Fetch every visit up to now. It runs beside whatever the user is doing: the range, the page
+/// and a search that is being typed stay as they are.
+function bringUpToDate() {
+  refreshing ??= (async () => {
+    const before = state.status;
+    setStatus("Fetching new visits from the browsers…");
+    try {
+      const report = await invoke("refresh_all_sources");
+      refreshedAt = Date.now();
+      await refreshSummary();
+      if (report.insertedVisits) {
+        await loadEras();
+        await countHistory(true);
+      } else if (state.tab === "sources") renderShell();
+      const reach = state.history?.days.at(-1)?.lastMs;
+      setStatus([
+        report.insertedVisits ? `${plural(report.insertedVisits, "new visit")}` : "No new visits",
+        reach ? `up to ${new Date(reach).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}` : "",
+        ...report.failures.map((failure) => `could not read ${failure}`)
+      ].filter(Boolean).join(" · "));
+    } catch (error) {
+      setStatus(`${before} · could not fetch new visits: ${error}`);
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
+}
+
+window.addEventListener("focus", () => {
+  if (refreshedAt && Date.now() - refreshedAt > REFRESH_AFTER_MS) bringUpToDate();
+});
 
 document.addEventListener("click", async (event) => {
   const button = event.target.closest("button");
@@ -1678,43 +1664,29 @@ document.addEventListener("click", async (event) => {
 
   try {
     if (button.dataset.timelinePage) {
-      const mode = state.timelineMode;
-      const visits = visibleVisits();
-      const total = ["day", "week", "month"].includes(mode)
-        ? periodStats(visits, mode).periods.length
-        : [...groupVisits(visits).entries()].length;
-      const pageSize = timelinePageSize(mode);
-      const step = timelinePageStep(mode);
-      if (total > pageSize) {
-        const maxStart = Math.max(0, total - pageSize);
-        const current = state.timelinePage[mode] ?? 0;
-        if (button.dataset.timelinePage === "next") {
-          state.timelinePage[mode] = current >= maxStart ? 0 : Math.min(maxStart, current + step);
-        } else {
-          state.timelinePage[mode] = current <= 0 ? maxStart : Math.max(0, current - step);
-        }
-      }
+      turnPage(state.timelineMode, button.dataset.timelinePage);
+      await showTimeline();
+      els.view.scrollTop = 0;
+      return;
+    }
+    if (button.dataset.openFrom) {
+      await goTo(button.dataset.openFrom, button.dataset.openTo, button.dataset.openMode || "day");
+      els.view.scrollTop = 0;
+      return;
+    }
+    if (button.id === "close-detail") {
+      state.detail = null;
+      state.selectedPageId = null;
       renderShell();
       return;
     }
     if (button.dataset.siteFilter) {
-      state.siteView.query = button.dataset.siteFilter;
-      state.tab = "sites";
-      await loadSites();
-      renderShell();
+      await openSite(button.dataset.siteFilter);
       return;
     }
     if (button.dataset.siteWindow) {
-      state.siteView.window = button.dataset.siteWindow;
-      if (state.siteView.window === "custom" && !state.siteView.customFrom && !state.siteView.customTo) {
-        const anchor = state.sitesCoverage?.dataLastMs;
-        if (anchor) {
-          state.siteView.customFrom = isoDay(anchor - 29 * DAY_MS);
-          state.siteView.customTo = isoDay(anchor);
-        }
-      }
-      await loadSites();
-      renderSites();
+      const { from, to } = range.preset(Number(button.dataset.siteWindow));
+      await pickRange(from, to);
       return;
     }
     if (button.id === "site-expand") {
@@ -1729,12 +1701,10 @@ document.addEventListener("click", async (event) => {
     }
     if (button.id === "site-reset") {
       Object.assign(state.siteView, {
-        query: "", sort: "visits", dir: "desc", group: "parent", window: "all",
-        customFrom: "", customTo: "", browser: "all", domainKind: "all",
+        query: "", sort: "visits", dir: "desc", group: "parent", browser: "all", domainKind: "all",
         minVisits: 0, savedOnly: false, limit: 150, expand: false, showLegend: true
       });
-      await loadSites();
-      renderSites();
+      await pickRange("", "");
       return;
     }
     if (button.dataset.tab) {
@@ -1742,26 +1712,22 @@ document.addEventListener("click", async (event) => {
       if (state.tab === "saved") await loadSaved();
       if (state.tab === "sites") await loadSites();
       if (state.tab === "agent") await loadAgentTab();
-      renderShell();
+      if (state.tab === "timeline") await showTimeline();
+      else renderShell();
       return;
     }
     if (button.dataset.timelineMode) {
       state.timelineMode = button.dataset.timelineMode;
-      renderShell();
+      localStorage.setItem(MODE_KEY, state.timelineMode);
+      state.tab = "timeline";
+      await showTimeline();
+      els.view.scrollTop = 0;
       return;
     }
-    if (button.id === "refresh-sources") {
+    if (button.id === "refresh-sources" || button.id === "refresh") {
       button.disabled = true;
-      button.textContent = "Refreshing...";
-      setStatus("Reading each active profile for visits newer than the last import...");
-      const report = await invoke("refresh_all_sources");
-      const failed = report.failures.length
-        ? ` ${report.failures.length} failed: ${report.failures.join("; ")}`
-        : "";
-      // refreshAll re-runs the search, which sets its own status — so report
-      // the outcome after it, or the user never sees this line.
-      await refreshAll();
-      setStatus(`Refreshed ${report.sourcesRefreshed} source(s), ${formatCount(report.insertedVisits)} new visits.${failed}`);
+      await bringUpToDate();
+      button.disabled = false;
       return;
     }
     if (button.id === "compact-agents") {
@@ -1783,7 +1749,7 @@ document.addEventListener("click", async (event) => {
       if (selected) {
         await importProfile({
           path: selected,
-          browser: selected.toLowerCase().includes("vivaldi") ? "Vivaldi" : "Chrome",
+          browser: null, // the folder tells
           profileName: selected.split(/[\\/]/).at(-1)
         });
       }
@@ -1799,7 +1765,6 @@ document.addEventListener("click", async (event) => {
       renderShell();
     }
     if (button.id === "run-search") await runSearch();
-    if (button.id === "refresh") await refreshAll();
     if (button.id === "save-meta") {
       const tags = document.querySelector("#tags").value.split(",").map((tag) => tag.trim()).filter(Boolean);
       const pinned = document.querySelector("#pin-page").checked;
@@ -1951,15 +1916,15 @@ document.addEventListener("change", async (event) => {
   const target = event.target;
   if (target.id === "filter-browser") {
     state.filters.browser = target.value;
-    renderShell();
+    await runSearch();
   }
   if (target.id === "filter-category") {
     state.filters.category = target.value;
-    renderShell();
+    await runSearch();
   }
   if (target.id === "filter-domain-kind") {
     state.filters.domainKind = target.value;
-    renderShell();
+    await runSearch();
   }
   if (target.id === "setting-favicons") {
     state.settings.showFavicons = target.checked;
@@ -2025,12 +1990,39 @@ document.addEventListener("change", async (event) => {
     state.siteView.limit = Number(target.value);
     renderSites();
   }
-  if (target.id === "site-date-from" || target.id === "site-date-to") {
-    if (target.id === "site-date-from") state.siteView.customFrom = target.value;
-    else state.siteView.customTo = target.value;
-    state.siteView.window = "custom";
-    await loadSites();
-    renderSitesKeepingFocus();
+});
+
+const range = createRange({
+  row: els.range,
+  corner: document.querySelector("#range-corner"),
+  read: () => ({ overview: state.history, eras: state.eras, from: state.filters.dateFrom, to: state.filters.dateTo }),
+  pick: (from, to) => pickRange(from, to).catch((error) => setStatus(String(error)))
+});
+
+let drawnWidth = 0;
+new ResizeObserver(() => {
+  const width = els.view.clientWidth;
+  if (width === drawnWidth) return;
+  drawnWidth = width;
+  if (state.tab === "timeline" && state.timelineMode === "all" && state.overview?.days.length) renderAll();
+}).observe(els.view);
+
+startAbcTests({
+  range,
+  useLong(look) {
+    state.longLook = look;
+    if (state.tab === "timeline" && state.timelineMode === "all" && state.overview) renderTimeline();
+  },
+  useEras(look) {
+    useEraLook(look);
+    if (state.tab === "timeline" && state.overview) renderTimeline();
+  },
+  // Brings up what a letter is about while it is pointed at.
+  async show(mode) {
+    if (state.tab === "timeline" && (!mode || state.timelineMode === mode)) return;
+    state.tab = "timeline";
+    if (mode) state.timelineMode = mode;
+    if (state.overview) await showTimeline();
   }
 });
 
@@ -2040,7 +2032,9 @@ document.addEventListener("change", async (event) => {
     state.profiles = await invoke("detect_profiles");
     await loadSites();
     await loadSaved();
+    await loadEras();
     await runSearch();
+    await bringUpToDate();
   } catch (error) {
     setStatus(String(error));
     renderShell();

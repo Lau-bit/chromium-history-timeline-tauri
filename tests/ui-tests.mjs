@@ -50,6 +50,9 @@ window.__t = {
   wait: (ms) => new Promise(r => setTimeout(r, ms)),
   tab: async (t) => { document.querySelector('[data-tab="'+t+'"]').click(); await new Promise(r=>setTimeout(r,1600)); },
   set: async (id, val, prop='value') => { const e=document.querySelector('#'+id); e[prop]=val; e.dispatchEvent(new Event('change',{bubbles:true})); await new Promise(r=>setTimeout(r,700)); },
+  mode: async (m, ms=900) => { document.querySelector('[data-timeline-mode="'+m+'"]').click(); await new Promise(r=>setTimeout(r,ms)); },
+  num: (s) => Number(String(s).replace(/\\D/g,'')),
+  dates: async (from, to) => { for (const [id, v] of [['date-from', from], ['date-to', to]]) { const e=document.querySelector('#'+id); e.value=v; e.dispatchEvent(new Event('change',{bubbles:true})); await new Promise(r=>setTimeout(r,900)); } },
   click: async (sel, ms=900) => { document.querySelector(sel).click(); await new Promise(r=>setTimeout(r,ms)); },
 };
 return 'ready';
@@ -182,7 +185,7 @@ await test('draw limit caps rows and reports the remainder', async () => {
 await test('window presets recompute against the data end, not today', async () => {
   const r = await ev(`
     const out = {};
-    for (const w of ['30','90','all']) {
+    for (const w of ['30','90','0']) {
       await __t.click('[data-site-window="'+w+'"]', 1500);
       out[w] = { sub: __t.q('.sites-coverage header p').textContent,
                  visits: Number(__t.q('.coverage-figures dd').textContent.replace(/\\D/g,'')) };
@@ -190,36 +193,31 @@ await test('window presets recompute against the data end, not today', async () 
     return out;
   `);
   assert(r['30'].visits < r['90'].visits, `30d (${r['30'].visits}) not smaller than 90d (${r['90'].visits})`);
-  assert(r['90'].visits < r.all.visits, `90d not smaller than all-time`);
-  return `30d ${r['30'].visits} < 90d ${r['90'].visits} < all ${r.all.visits}`;
+  assert(r['90'].visits < r['0'].visits, `90d not smaller than all-time`);
+  return `30d ${r['30'].visits} < 90d ${r['90'].visits} < all ${r['0'].visits}`;
 });
 
-await test('a reversed custom range yields an empty window, not a crash', async () => {
+await test('dates the wrong way round are put in order', async () => {
   const r = await ev(`
-    await __t.click('[data-site-window="custom"]', 1400);
-    const f=__t.q('#site-date-from'); f.value='2026-07-01'; f.dispatchEvent(new Event('change',{bubbles:true}));
-    await __t.wait(1200);
-    const t=__t.q('#site-date-to'); t.value='2026-02-01'; t.dispatchEvent(new Event('change',{bubbles:true}));
-    await __t.wait(1400);
-    return { sub: __t.q('.sites-coverage header p').textContent,
-             rows: __t.all('.site-row').length,
-             body: __t.q('.site-groups').textContent.trim().slice(0,60) };
+    await __t.dates('2026-07-01', '2026-02-01');
+    return { from: __t.q('#date-from').value, to: __t.q('#date-to').value, rows: __t.all('.site-row').length };
   `);
-  assert(/No visits in this window/.test(r.sub), `expected an empty-window message, got "${r.sub}"`);
-  assert(r.rows === 0, `${r.rows} rows drawn for an impossible range`);
-  return 'empty window handled';
+  assert(r.from === '2026-02-01' && r.to === '2026-07-01' && r.rows > 0, JSON.stringify(r));
+  return `${r.from} to ${r.to}`;
 });
 
-await test('a far-future range is empty and does not throw', async () => {
+await test('dates without any visits give an empty page, not a crash', async () => {
   const r = await ev(`
-    const f=__t.q('#site-date-from'); f.value='2099-01-01'; f.dispatchEvent(new Event('change',{bubbles:true}));
-    await __t.wait(1200);
-    const t=__t.q('#site-date-to'); t.value='2099-12-31'; t.dispatchEvent(new Event('change',{bubbles:true}));
-    await __t.wait(1400);
-    return { sub: __t.q('.sites-coverage header p').textContent, rows: __t.all('.site-row').length };
+    await __t.click('[data-range-all]'); await __t.dates('2099', '2099');
+    const sites = { sub: __t.q('.sites-coverage header p').textContent, rows: __t.all('.site-row').length };
+    await __t.tab('timeline');
+    const empty = {};
+    for (const m of ['all','year','2d','list']) { await __t.mode(m, 400); empty[m] = __t.q('#view h2').textContent; }
+    await __t.tab('sites'); await __t.click('#site-reset', 1600);
+    return { ...sites, empty };
   `);
-  assert(r.rows === 0, `${r.rows} rows in 2099`);
-  await ev(`await __t.click('#site-reset', 1600); return 1;`);
+  assert(/No visits in this window/.test(r.sub) && r.rows === 0, `${r.rows} rows in 2099: ${r.sub}`);
+  assert(Object.values(r.empty).every((t) => t === 'No visits on these dates'), JSON.stringify(r.empty));
   return r.sub;
 });
 
@@ -270,6 +268,7 @@ console.log('\n== Timeline tab ==');
 await test('2D labels never escape the lane field', async () => {
   const r = await ev(`
     await __t.tab('timeline');
+    await __t.mode('2d');
     const s = __t.q('#setting-labels'); if (!s.checked) s.click();
     await __t.wait(1500);
     const out = {};
@@ -320,7 +319,7 @@ await test('lane count caps lanes per day and raising it shows more', async () =
 await test('all timeline modes render', async () => {
   const r = await ev(`
     const out = {};
-    for (const m of ['2d','day','week','month','list']) {
+    for (const m of ['all','year','month','week','day','2d','list']) {
       document.querySelector('[data-timeline-mode="'+m+'"]').click();
       await __t.wait(1200);
       out[m] = __t.q('#view').children.length;
@@ -330,6 +329,103 @@ await test('all timeline modes render', async () => {
   `);
   for (const [m, n] of Object.entries(r)) assert(n > 0, `mode ${m} rendered nothing`);
   return Object.keys(r).join(', ');
+});
+
+await test('every mode counts the whole history', async () => {
+  // The defect this replaces: all modes were made of the newest 700 visits, so "month" was two days.
+  const r = await ev(`
+    const total = __t.num(__t.q('#summary dd').textContent), out = {};
+    await __t.mode('all'); out.all = __t.num(__t.q('.long-view header p').textContent.match(/([\\d,]+) visits/)[1]);
+    for (const m of ['year','month','week','day']) {
+      await __t.mode(m); let sum = 0, pages = 0;
+      for (;;) {
+        const seen = [...new Set(__t.all('.period-open').map(b => b.dataset.openFrom))];
+        for (const c of __t.all('.period-card')) sum += __t.num(c.querySelector('.period-metrics strong').textContent);
+        pages++;
+        const next = __t.q('[data-timeline-page="older"]');
+        if (!next || next.disabled) break;
+        next.click(); await __t.wait(120);
+      }
+      out[m] = sum; out[m + 'Pages'] = pages;
+    }
+    return { total, out };
+  `);
+  for (const m of ['all', 'year', 'month', 'week', 'day']) assert(r.out[m] === r.total, `${m} adds up to ${r.out[m]}, the database holds ${r.total}`);
+  return `${r.total} visits in each; ${r.out.dayPages} pages of days`;
+});
+
+await test('2D and List page through every single day, whole', async () => {
+  const r = await ev(`
+    await __t.mode('day'); const out = {};
+    for (const [m, sel] of [['2d', '.day-map h2'], ['list', '.day > h2']]) {
+      await __t.mode(m); const days = []; let most = 0, pages = 0;
+      for (;;) {
+        days.push(...__t.all(sel).map(h => h.textContent));
+        most = Math.max(most, __t.all('.visit-dot, .visit').length); pages++;
+        const next = __t.q('[data-timeline-page="older"]'); if (next.disabled) break;
+        const was = __t.q('.timeline-pager span').textContent; next.click();
+        for (let i = 0; i < 100 && __t.q('.timeline-pager span').textContent === was; i++) await __t.wait(30);
+      }
+      out[m] = { days: days.length, unique: new Set(days).size, sorted: days.every((d, i) => !i || d < days[i-1]), most, pages };
+    }
+    await __t.click('[data-timeline-page="first"]');
+    return out;
+  `);
+  assert(r['2d'].days === r['2d'].unique && r['2d'].sorted && r.list.sorted, JSON.stringify(r));
+  assert(r['2d'].days === r.list.days && r['2d'].most === r.list.most, `2D and List disagree: ${JSON.stringify(r)}`);
+  return `${r['2d'].days} days on ${r['2d'].pages} pages, at most ${r['2d'].most} visits on one`;
+});
+
+await test('a click in a long view goes into that stretch', async () => {
+  const r = await ev(`
+    await __t.mode('month');
+    const open = __t.all('.period-open').at(-1), wanted = [open.dataset.openFrom, open.dataset.openTo];
+    open.click(); await __t.wait(900);
+    const mode = __t.q('[data-timeline-mode].active').textContent;
+    const got = [__t.q('#date-from').value, __t.q('#date-to').value], cards = __t.all('.period-card').length;
+    await __t.click('[data-range-all]');
+    return { wanted, got, mode, cards };
+  `);
+  assert(String(r.wanted) === String(r.got) && r.mode === 'Day' && r.cards > 0, JSON.stringify(r));
+  return `${r.got.join(' to ')}, ${r.cards} day cards`;
+});
+
+await test('the main browser of each era is on the axis, the strip and the cards', async () => {
+  const r = await ev(`
+    await __t.mode('all'); const names = () => __t.all('.era-layer text').map(t => t.textContent);
+    const all = names(), strip = __t.all('.strip-era').length;
+    const box = __t.q('.long-chart svg:not(.era-layer)').getBoundingClientRect();
+    const second = __t.all('.era-layer text')[1].getBoundingClientRect();
+    const at = { clientX: second.left + 4, clientY: second.top + 6, bubbles: true };
+    __t.q('.long-chart').dispatchEvent(new PointerEvent('pointermove', at));
+    const tip = __t.q('#tip').innerText;
+    __t.q('.long-chart').dispatchEvent(new MouseEvent('click', at)); await __t.wait(900);
+    const picked = names(), dates = [__t.q('#date-from').value, __t.q('#date-to').value], mode = __t.q('[data-timeline-mode].active').textContent;
+    // A search changes what is counted, not which browser was in use.
+    __t.q('#search').value = 'youtube'; await __t.click('#run-search'); const searched = names();
+    __t.q('#search').value = ''; await __t.click('#run-search'); await __t.click('[data-range-all]');
+    await __t.mode('year'); const card = __t.q('.card-eras').textContent;
+    return { all, strip, tip, picked, dates, mode, searched, card };
+  `);
+  assert(r.all.length >= 2 && r.strip >= r.all.length, JSON.stringify(r));
+  assert(r.tip.startsWith(r.all[1]) && String(r.picked) === r.all[1] && r.mode === 'All', JSON.stringify(r));
+  assert(String(r.searched) === String(r.picked), `a search moved the eras: ${r.searched}`);
+  assert(r.card.split(' → ').every((name) => r.all.includes(name)), r.card);
+  return `${r.all.join(', ')}; ${r.all[1]} ${r.dates.join(' to ')}`;
+});
+
+await test('a typed date must be a date', async () => {
+  const r = await ev(`
+    await __t.mode('all');
+    const field = __t.q('#date-from'); field.value = '2026-02-30'; field.dispatchEvent(new Event('change',{bubbles:true}));
+    await __t.wait(300);
+    const bad = field.classList.contains('bad') && __t.q('#date-from') === field;
+    await __t.dates('2026-03', '2026-03');
+    const out = { bad, from: __t.q('#date-from').value, to: __t.q('#date-to').value };
+    await __t.click('[data-range-all]'); return out;
+  `);
+  assert(r.bad && r.from === '2026-03-01' && r.to === '2026-03-31', JSON.stringify(r));
+  return 'refused 2026-02-30, took 2026-03 as the month';
 });
 
 console.log('\n== Other tabs / layout ==');
@@ -359,7 +455,7 @@ await test('no horizontal page scroll at the minimum window width', async () => 
 
 await test('page detail opens from a timeline dot', async () => {
   const r = await ev(`
-    await __t.tab('timeline');
+    await __t.tab('timeline'); await __t.mode('2d');
     const dot = __t.q('.visit-dot'); if (!dot) return { skipped: true };
     dot.click(); await __t.wait(1400);
     return { title: __t.q('#detail-view h2')?.textContent?.slice(0,50) || null,
@@ -373,7 +469,7 @@ await test('page detail opens from a timeline dot', async () => {
 console.log('\n== Curated layer round trip (write path) ==');
 await test('pin/tag/note saves, surfaces, and can be undone', async () => {
   const r = await ev(`
-    await __t.tab('timeline');
+    await __t.tab('timeline'); await __t.mode('2d');
     __t.q('.visit-dot').click(); await __t.wait(1400);
     const title = __t.q('#detail-view h2')?.textContent || '';
 

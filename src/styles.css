@@ -4,6 +4,17 @@
   background: #101214;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  /* More visits, lighter. */
+  --level-0: #171d1e;
+  --level-1: #285249;
+  --level-2: #38776a;
+  --level-3: #519d8d;
+  --level-4: #82cdbc;
+  --level-5: #cdf8ec;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 * {
@@ -135,6 +146,15 @@ a {
   overflow: hidden;
 }
 
+/* The width goes to the history until a page is opened. */
+#app.no-detail {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#app.no-detail .detail {
+  display: none;
+}
+
 .detail {
   background: #141819;
   border-color: #252c2d;
@@ -148,7 +168,7 @@ a {
 
 .workspace {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -280,7 +300,7 @@ a {
 
 .browser-controls {
   display: grid;
-  grid-template-columns: auto minmax(150px, 1fr) 116px 116px auto auto auto auto;
+  grid-template-columns: auto minmax(150px, 1fr) repeat(5, auto);
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -419,7 +439,7 @@ a {
 
 .mode-toggle {
   display: grid;
-  grid-template-columns: repeat(5, auto);
+  grid-template-columns: repeat(7, auto);
   border: 1px solid #3d4647;
   border-radius: 7px;
   overflow: hidden;
@@ -443,6 +463,7 @@ a {
 }
 
 .view {
+  grid-row: 3;
   min-width: 0;
   min-height: 0;
   overflow: auto;
@@ -450,6 +471,7 @@ a {
 }
 
 .status {
+  grid-row: 4;
   min-height: 32px;
   border-top: 1px solid #252c2d;
   color: #aab3b1;
@@ -499,7 +521,7 @@ a {
 }
 
 .timeline-pager span {
-  min-width: 150px;
+  min-width: 330px;
   color: #cfe1dd;
   font-size: 13px;
   text-align: center;
@@ -941,7 +963,7 @@ a {
 
 .weekday-bars {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(var(--bars, 7), 1fr);
   align-items: end;
   gap: 6px;
   min-height: 132px;
@@ -960,7 +982,6 @@ a {
 
 .weekday-bars i {
   width: 100%;
-  min-height: 5px;
   border-radius: 6px 6px 2px 2px;
   background: #6aa99a;
 }
@@ -1082,11 +1103,8 @@ a {
   font-size: 12px;
 }
 
-.detail-empty {
-  color: #9da8a6;
-}
-
 .detail-head {
+  position: relative;
   display: grid;
   gap: 8px;
   margin-bottom: 16px;
@@ -1327,21 +1345,6 @@ blockquote {
   border-color: #93e0ce;
   background: #234641;
   color: #eafaf5;
-}
-
-.window-custom {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-
-.window-custom label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: #cfe1dd;
-  font-size: 12px;
 }
 
 .coverage-note {
@@ -1854,4 +1857,475 @@ pre {
   background: #0c0f10;
   color: #d9e4e1;
   padding: 12px;
+}
+
+#close-detail {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.period-open {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: inherit;
+}
+
+.period-open:hover {
+  background: none;
+  color: #93e0ce;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ---- the date range ------------------------------------------------------------------ */
+.range-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-bottom: 1px solid #252c2d;
+  background: #121718;
+}
+
+.range-row:empty {
+  display: none;
+}
+
+.range-row p {
+  margin: 0;
+}
+
+.range-corner {
+  display: grid;
+  grid-template-columns: 116px 116px;
+  gap: 6px;
+}
+
+.range-dates {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: #aeb8b6;
+}
+
+.date-field {
+  position: relative;
+  display: block;
+  width: 128px;
+}
+
+.date-field input:not([type="date"]) {
+  padding-right: 32px;
+  font-variant-numeric: tabular-nums;
+}
+
+.date-field input::placeholder {
+  color: #aeb8b6;
+}
+
+.date-field input.bad {
+  border-color: #e0786c;
+}
+
+.date-field button {
+  position: absolute;
+  inset: 3px 3px 3px auto;
+  width: 28px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23b9c1bf' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2v4M16 2v4M3 10h18'/%3E%3Crect x='3' y='4' width='18' height='18' rx='2'/%3E%3C/svg%3E") center no-repeat;
+}
+
+.date-field button:hover {
+  background-color: #2b3435;
+}
+
+/* Only there to open the browser's calendar in the right place. */
+.date-field input[type="date"] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.range-said {
+  flex: none;
+  min-width: 160px;
+  color: #aeb8b6;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.range-said b {
+  color: #f1f0ec;
+}
+
+.range-row > [data-range-all] {
+  flex: none;
+}
+
+.strip {
+  flex: 1;
+  min-width: 0;
+  user-select: none;
+}
+
+.strip-bars {
+  position: relative;
+  height: 34px;
+  border-radius: 4px;
+  background: #0d1112;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.strip-bars svg {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.strip-bars path {
+  fill: #6aa99a;
+}
+
+.strip-window {
+  position: absolute;
+  inset: 0 auto;
+  min-width: 3px;
+  border-radius: 3px;
+  background: rgba(147, 224, 206, 0.14);
+  box-shadow: inset 0 0 0 1px #93e0ce;
+}
+
+.strip-window i {
+  position: absolute;
+  inset: 0 auto;
+  left: -5px;
+  width: 11px;
+  cursor: ew-resize;
+}
+
+.strip-window i::after {
+  content: "";
+  position: absolute;
+  inset: 8px 4px;
+  border-radius: 2px;
+  background: #cdf8ec;
+}
+
+.strip-window i:last-child {
+  left: auto;
+  right: -5px;
+}
+
+.strip-months {
+  position: relative;
+  height: 17px;
+  margin-top: 4px;
+}
+
+.strip-months button {
+  position: absolute;
+  min-height: 0;
+  padding: 0 0 0 1px;
+  border: 0;
+  background: none;
+  color: #aeb8b6;
+  font-size: 11px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.strip-months button:hover {
+  color: #ffffff;
+  text-decoration: underline;
+}
+
+.range-buttons,
+.range-months {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.range-row button.active {
+  border-color: #93e0ce;
+  background: #234641;
+  color: #eafaf5;
+}
+
+.range-tiles {
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(12, minmax(34px, 1fr));
+  gap: 2px;
+  max-width: 780px;
+  user-select: none;
+  touch-action: none;
+}
+
+.range-tiles button {
+  position: relative;
+  padding: 0;
+  border-radius: 3px;
+  font-size: 13px;
+}
+
+/* How much there is in the month. */
+.range-tiles button::after {
+  content: "";
+  position: absolute;
+  inset: auto auto 0 0;
+  width: var(--fill);
+  height: 3px;
+  border-radius: 2px;
+  background: #6aa99a;
+}
+
+/* ---- the All view -------------------------------------------------------------------- */
+.long-view {
+  display: grid;
+  gap: 12px;
+  border: 1px solid #273031;
+  border-radius: 8px;
+  background: #101516;
+  padding: 12px;
+}
+
+.long-view > header {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 8px 24px;
+  flex-wrap: wrap;
+}
+
+.long-view h2 {
+  margin: 0;
+  font-size: 19px;
+}
+
+.long-view p {
+  margin: 3px 0 0;
+  color: #aeb8b6;
+  font-size: 13px;
+}
+
+.long-chart {
+  position: relative;
+}
+
+.long-chart svg {
+  position: relative;
+  display: block;
+}
+
+/* Behind the chart and on the same coordinates; the row of names is above it. */
+.long-chart .era-layer {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.long-chart .era-layer text {
+  fill: #aeb8b6;
+  font-size: 12px;
+}
+
+.era-line {
+  opacity: 0.85;
+}
+
+.long-chart .era-layer text.bright {
+  fill: #f1f0ec;
+  font-size: 13px;
+}
+
+.era-change {
+  stroke: #8b9694;
+  stroke-dasharray: 3 4;
+}
+
+.strip-era {
+  position: absolute;
+  inset-block: 0;
+  pointer-events: none;
+}
+
+[data-eras~="line"] .strip-era::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -4px;
+  height: 2px;
+  background: var(--era);
+  opacity: 0.75;
+}
+
+[data-eras~="marks"] .strip-era:not(:first-of-type) {
+  border-left: 1px dashed #8b9694;
+}
+
+.card-eras i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--era);
+}
+
+:root:not([data-eras~="line"]) .card-eras i {
+  display: none;
+}
+
+.card-eras img {
+  width: 14px;
+  height: 14px;
+  margin-right: 5px;
+  vertical-align: -2px;
+}
+
+.long-chart text {
+  fill: #dce7e4;
+  font-size: 13px;
+}
+
+.long-chart .axis text,
+.long-chart text.figure {
+  fill: #aeb8b6;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.long-chart text.year {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.long-chart .axis line,
+.long-chart .grid line {
+  stroke: #232b2c;
+}
+
+.long-chart .track {
+  stroke: #1b2223;
+}
+
+.long-chart .total {
+  fill: #6aa99a;
+}
+
+.long-chart .mark-box {
+  fill: rgba(255, 255, 255, 0.07);
+  stroke: #ffffff;
+  pointer-events: none;
+}
+
+.long-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  color: #aeb8b6;
+  font-size: 12px;
+}
+
+.long-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.long-legend i,
+#tip i {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+}
+
+.long-months {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 8px;
+}
+
+.long-months button {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-content: start;
+  gap: 5px 8px;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+.long-months ul,
+#tip ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: #b9c1bf;
+  font-size: 12px;
+}
+
+.long-months ul {
+  grid-column: 1 / -1;
+}
+
+.long-months li,
+#tip li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.long-months li b,
+#tip li b {
+  display: inline-block;
+  min-width: 34px;
+  color: #f1f0ec;
+  font-variant-numeric: tabular-nums;
+}
+
+#tip {
+  position: fixed;
+  z-index: 30;
+  display: grid;
+  gap: 2px;
+  max-width: 320px;
+  padding: 8px 10px;
+  border: 1px solid #3d4647;
+  border-radius: 6px;
+  background: #1a2021;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  color: #b9c1bf;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+#tip strong {
+  color: #ffffff;
+  font-size: 14px;
+}
+
+#tip ul {
+  margin-top: 4px;
 }

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The page may send events: the ABC menu needs it (src/looks-abc.js).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

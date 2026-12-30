@@ -23,7 +23,7 @@ const report = (name, ok, detail) => {
 };
 
 const SIZES = [[1120, 680], [1280, 800], [1920, 1080]];
-const TABS = ['timeline', 'saved', 'sites', 'sources', 'agent', 'interface'];
+const TABS = ['timeline all', 'timeline year', 'timeline month', 'timeline 2d', 'saved', 'sites', 'sources', 'agent', 'interface'];
 
 for (const [width, height] of SIZES) {
   await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
@@ -32,7 +32,8 @@ for (const [width, height] of SIZES) {
 
   for (const tab of TABS) {
     const r = await ev(`
-      document.querySelector('[data-tab="${tab}"]').click();
+      document.querySelector('[data-tab="${tab.split(' ')[0]}"]').click();
+      ${tab.includes(' ') ? `await new Promise(r=>setTimeout(r,500)); document.querySelector('[data-timeline-mode="${tab.split(' ')[1]}"]').click();` : ''}
       await new Promise(r=>setTimeout(r,1400));
       const doc = document.documentElement;
       // Any element sticking out past the viewport's right edge.
